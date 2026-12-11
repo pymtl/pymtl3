@@ -142,14 +142,20 @@ PYMTL_CPP_BITS=1 PYTHONPATH=. pytest -p pytest_plugin.pytest_pymtl3 \
 
 ## Performance Summary
 
-Measured on Python 3.10.20, Apple Silicon (`arm64`), median of 3 runs in isolated subprocesses with bit-exact output verification across all engines (see [benchmarks/RESULTS.md](../../../benchmarks/RESULTS.md) for full details):
+Measured on Python 3.10.20, Apple Silicon (`arm64`), Verilator 5.054 (`VerilogTranslationImportPass`, `fast=True`, `-O3`), median of 3 runs in isolated subprocesses with bit-exact output verification across all engines (see [benchmarks/RESULTS.md](../../../benchmarks/RESULTS.md) for full details including cold/cached compile latency):
 
-| Benchmark | Workload Type | `py-default` | `cpp-runtime` | `cpp-compiled` (`sim_tick`) | `cpp-compiled` (`sim_tick_n`) |
-|---|---|---:|---:|---:|---:|
-| `pipeline_64` | Pure RTL 64-stage ALU pipeline | 3.2K/s (1.0×) | 50.2K/s (**15.5×**) | 8.44M/s (**2601.7×**) | 9.55M/s (**2943.3×**) |
-| `systolic_4x4` | Pure RTL 4×4 MAC systolic array | 20.8K/s (1.0×) | 139.4K/s (**6.7×**) | 10.27M/s (**495.0×**) | 12.64M/s (**609.0×**) |
-| `checksum_rtl` | Pure RTL 128-bit `ChecksumRTL` | 14.4K/s (1.0×) | 206.9K/s (**14.4×**) | 11.15M/s (**774.8×**) | 13.80M/s (**959.1×**) |
-| `scc_arbiter_ring` | Pure RTL 16-node dynamic SCC ring | 3.1K/s (1.0×) | 32.9K/s (**10.6×**) | 6.53M/s (**2099.0×**) | 7.48M/s (**2401.7×**) |
-| `proc_rtl_vvadd` | Hybrid RTL+CL 5-stage RISC-V `ProcRTL` | 5.5K/s (1.0×) | 24.8K/s (**4.5×**) | 47.0K/s (**8.5×**) | — |
-| `proc_cl_vvadd` | Pure CL RISC-V `ProcCL` | 17.5K/s (1.0×) | 32.9K/s (**1.9×**) | 35.3K/s (**2.0×**) | — |
-| `large_netlist_1000` | Pure RTL 1,000-stage chain (2,001 blocks) | 507/s (1.0×) | 2.2K/s (**4.3×**) | 219.5K/s (**433.1×**) | 206.7K/s (**407.9×**) |
+| Benchmark | Workload Type | `py-default` | `py-verilator` (-O3) | `cpp-runtime` | `cpp-compiled` (`sim_tick`) | `cpp-compiled` (`sim_tick_n`) |
+|---|---|---:|---:|---:|---:|---:|
+| `pipeline_64` | Pure RTL 64-stage ALU pipeline | 3.2K/s (1.0×) | 471.4K/s (**145.8×**) | 49.3K/s (**15.2×**) | 8.49M/s (**2623.8×**) | 9.72M/s (**3003.8×**) |
+| `systolic_4x4` | Pure RTL 4×4 MAC systolic array | 21.9K/s (1.0×) | 478.3K/s (**21.8×**) | 146.4K/s (**6.7×**) | 10.83M/s (**493.8×**) | 12.80M/s (**583.5×**) |
+| `checksum_rtl` | Pure RTL 128-bit `ChecksumRTL` | 15.5K/s (1.0×) | 441.2K/s (**28.4×**) | 217.9K/s (**14.0×**) | 11.22M/s (**722.1×**) | 13.80M/s (**887.8×**) |
+| `scc_arbiter_ring` | Pure RTL 16-node dynamic SCC ring | 3.6K/s (1.0×) | 469.5K/s (**130.8×**) | 32.5K/s (**9.1×**) | 6.80M/s (**1895.2×**) | 7.35M/s (**2048.3×**) |
+| `proc_rtl_vvadd` | Hybrid RTL+CL 5-stage RISC-V `ProcRTL` | 5.6K/s (1.0×) | 6.7K/s (**1.2×**) | 25.7K/s (**4.6×**) | 50.3K/s (**9.0×**) | — |
+| `proc_cl_vvadd` | Pure CL RISC-V `ProcCL` | 18.1K/s (1.0×) | — | 33.0K/s (**1.8×**) | 36.4K/s (**2.0×**) | — |
+| `large_netlist_1000` | Pure RTL 1,000-stage chain (2,001 blocks) | 528/s (1.0×) | 458.1K/s (**868.3×**) | 2.2K/s (**4.1×**) | 211.0K/s (**400.0×**) | 211.3K/s (**400.5×**) |
+
+### Comparison vs. PyMTL3's Verilator Path (`py-verilator`)
+
+- **Small/medium pure RTL (`pipeline_64`, `systolic_4x4`, `checksum_rtl`, `scc_arbiter_ring`)**: `cpp-compiled` runs **14×–31× faster** than `py-verilator` (**6.8M–13.8M cycles/sec** vs. ~440–480K cycles/sec) with **8×–22× faster cold compile times** (~105–293 ms vs. ~2.1–2.3 s). PyMTL3's Verilator wrapper incurs ~2.1 µs/cycle of Python + CFFI port-marshalling overhead per `sim_tick()`.
+- **Hybrid RTL + CL co-simulation (`proc_rtl_vvadd`)**: `cpp-compiled` runs **7.5× faster** than `py-verilator` (50.3K/s vs. 6.7K/s), and even zero-JIT `cpp-runtime` is **3.8× faster** (25.7K/s). Because `cpp-compiled` shares `CppBitsObject*` pointers directly between compiled RTL blocks and Python CL blocks (`MagicMemoryCL`, `TestSrcCL`, `TestSinkCL`), it eliminates the CFFI boundary marshalling overhead that dominates `py-verilator` on wide processor interfaces.
+- **Very large pure-RTL netlists (`large_netlist_1000`)**: `py-verilator` is **2.2× faster** in steady-state throughput (458K/s vs. 211K/s) and cold-compiles faster (3.0 s vs. 7.4 s), because Verilator packs all 1,000 registers into a contiguous C++ state struct in L1 cache rather than accessing per-signal heap-allocated `CppBitsObject*` pointers.

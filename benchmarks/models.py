@@ -31,9 +31,9 @@ class PipeStageRTL(Component):
     s.in_ = InPort(Bits32)
     s.out = OutPort(Bits32)
     s.comb = Wire(Bits32)
-    s.reg = RegRst(Bits32, reset_value=0)
-    s.reg.in_ //= s.comb
-    s.out //= s.reg.out
+    s.reg_ = RegRst(Bits32, reset_value=0)
+    s.reg_.in_ //= s.comb
+    s.out //= s.reg_.out
 
     k = Bits32((stage_id * 0x9e3779b1 + 0x13579bdf) & 0xffffffff)
 
@@ -214,6 +214,8 @@ class SccArbiterRingTop(Component):
       for i in range(N):
         s.nodes[i].stop @= (s.stop_idx == i)
 
+    mid = N // 2
+
     @update_ff
     def up_step():
       if s.reset:
@@ -221,7 +223,7 @@ class SccArbiterRingTop(Component):
         s.acc <<= 0
       else:
         s.stop_idx <<= s.stop_idx + Bits4(1)
-        s.acc <<= s.acc + zext(s.nodes[0].token_out, 32) + zext(s.nodes[N // 2].token_out, 32)
+        s.acc <<= s.acc + zext(s.nodes[0].token_out, 32) + zext(s.nodes[mid].token_out, 32)
 
 
 # -------------------------------------------------------------------------

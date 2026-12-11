@@ -8,6 +8,7 @@ This benchmark suite compares PyMTL3's original Python simulation engines agains
 |---|---|---|
 | `py-default` | `DefaultPassGroup` + `PythonBits` | Upstream PyMTL3 default Python simulator (baseline `1.0×`) |
 | `py-mamba` | `Mamba2020` + `PythonBits` | Upstream PyMTL3 Mamba trace-breaking pass on CPython |
+| `py-verilator` | `VerilogTranslationImportPass` (`fast=True`, `-O3`) + `DefaultPassGroup` | Upstream PyMTL3 RTL → SystemVerilog → Verilator CFFI path (skipped automatically if `verilator` is not in `PATH` or on pure-CL models) |
 | `cpp-runtime` | `CppSimPassGroup` + `CppBits` | Zero-compile-latency C++17 runtime engine + native `Bits` |
 | `cpp-compiled` | `CppCompiledPassGroup` + `CppBits` | C++17 runtime + native compiled RTL kernels & fused segments (`sim_tick`) |
 | `cpp-compiled-batch` | `CppCompiledPassGroup` + `CppBits` | Same as `cpp-compiled`, stepping pure-RTL models via `sim_tick_n(N)` |

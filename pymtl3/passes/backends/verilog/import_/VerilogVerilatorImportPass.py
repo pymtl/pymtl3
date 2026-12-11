@@ -687,10 +687,7 @@ class VerilogVerilatorImportPass( BasePass ):
     UNSIGNED_8  = 'unsigned char'
     UNSIGNED_16 = 'unsigned short'
     UNSIGNED_32 = 'unsigned int'
-    if sys.maxsize > 2**32:
-      UNSIGNED_64 = 'unsigned long'
-    else:
-      UNSIGNED_64 = 'unsigned long long'
+    UNSIGNED_64 = 'uint64_t'
     if    nbits <= 8:  data_type = UNSIGNED_8
     elif  nbits <= 16: data_type = UNSIGNED_16
     elif  nbits <= 32: data_type = UNSIGNED_32
@@ -709,7 +706,8 @@ class VerilogVerilatorImportPass( BasePass ):
     ret       = []
     c_dim     = s._get_c_dim( port )
     nbits     = s._get_c_nbits( port )
-    deference = '&' if nbits <= 64 else ''
+    deference = '&'
+    wide_sub  = '' if nbits <= 64 else '[0]'
     name      = s._verilator_name( name )
 
     if c_dim:
@@ -721,7 +719,7 @@ for ( int i_{idx} = 0; i_{idx} < {dim_size}; i_{idx}++ )
 """
       assign_template = \
 """\
-m->{name}{sub} = {deference}model->{name}{sub};
+m->{name}{sub} = {deference}model->{name}{sub}{wide_sub};
 """
 
       for idx, dim_size in enumerate( n_dim_size ):
@@ -736,7 +734,7 @@ m->{name}{sub} = {deference}model->{name}{sub};
           ret[ idx ] = "  " + ret[ idx ]
 
     else:
-      ret.append(f'm->{name} = {deference}model->{name};')
+      ret.append(f'm->{name} = {deference}model->{name}{wide_sub};')
 
     return ret
 

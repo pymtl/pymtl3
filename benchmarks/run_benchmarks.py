@@ -9,6 +9,7 @@ the C++17 simulation engine across 7 diverse hardware workloads.
 Engines compared:
   - py-default        : Original PyMTL3 (DefaultPassGroup + PythonBits)
   - py-mamba          : Original PyMTL3 Mamba (Mamba2020 + PythonBits)
+  - py-verilator      : Original PyMTL3 RTL->SystemVerilog->Verilator (-O3)
   - cpp-runtime       : C++17 runtime engine + CppBits (zero compile latency)
   - cpp-compiled      : C++17 runtime + native compiled RTL kernels (sim_tick)
   - cpp-compiled-batch: C++17 compiled kernels via sim_tick_n(N) (pure RTL)
@@ -36,10 +37,14 @@ from benchmarks.models import ALL_BENCHMARKS, build_benchmark
 ENGINES = [
     ("py-default",         {"PYMTL_BITS": "1", "PYMTL_CPP_BITS": "0"}),
     ("py-mamba",           {"PYMTL_BITS": "1", "PYMTL_CPP_BITS": "0"}),
+    ("py-verilator",       {"PYMTL_BITS": "1", "PYMTL_CPP_BITS": "0"}),
     ("cpp-runtime",        {"PYMTL_BITS": "0", "PYMTL_CPP_BITS": "1"}),
     ("cpp-compiled",       {"PYMTL_BITS": "0", "PYMTL_CPP_BITS": "1"}),
     ("cpp-compiled-batch", {"PYMTL_BITS": "0", "PYMTL_CPP_BITS": "1"}),
 ]
+
+# Pure-CL benchmarks cannot be translated to SystemVerilog/Verilator
+VERILATOR_UNSUPPORTED = {"proc_cl_vvadd"}
 
 
 def run_worker(bench, engine, extra_env, repeats, cache_dir):
@@ -83,11 +88,18 @@ def main():
   # Use a fresh temporary cache dir so cold compile times are genuinely measured!
   cache_dir = tempfile.mkdtemp(prefix="pymtl3_bench_cache_")
   all_results = {}
+  has_verilator = shutil.which("verilator") is not None
+  vl_ver = ""
+  if has_verilator:
+    vl_ver = subprocess.check_output(["verilator", "--version"], text=True).strip()
 
-  print("=" * 98)
-  print("PyMTL3 Simulation Engine Benchmark Suite: Original Python vs C++17 Engine")
-  print(f"Python: {platform.python_version()} | Machine: {platform.machine()} | OS: {platform.platform()}")
-  print("=" * 98)
+  print("=" * 108)
+  print("PyMTL3 Simulation Engine Benchmark Suite: Original Python + Verilator vs C++17 Engine")
+  print(
+      f"Python: {platform.python_version()} | Machine: {platform.machine()} | OS: {platform.platform()}"
+      + (f" | {vl_ver}" if vl_ver else " | Verilator: not installed")
+  )
+  print("=" * 108)
 
   try:
     for bench in args.benches:
@@ -98,6 +110,8 @@ def main():
 
       for eng_name, eng_env in ENGINES:
         if eng_name == "cpp-compiled-batch" and kind != "pure_rtl":
+          continue
+        if eng_name == "py-verilator" and (not has_verilator or bench in VERILATOR_UNSUPPORTED):
           continue
         r = run_worker(bench, eng_name, eng_env, args.repeats, cache_dir)
         assert r["verified"], f"Verification failed for {bench} / {eng_name}"
@@ -117,11 +131,13 @@ def main():
               f" | compiled={st['compiled_blocks']}/{st['compiled_blocks'] + st['python_blocks']} blks"
               f" | cold={r['cold_apply_ms']:.0f}ms, cached={r['warm_apply_ms']:.1f}ms"
           )
+        elif eng_name == "py-verilator":
+          extra = f" | cold={r['cold_apply_ms']:.0f}ms, cached={r['warm_apply_ms']:.1f}ms"
         elif eng_name in ("py-default", "cpp-runtime"):
           extra = f" | apply={r['warm_apply_ms']:.1f}ms"
         print(
             f"  {eng_name:<19} {r['cycles']:>6} cyc | {r['sim_ms']:>8.2f} ms | "
-            f"{fmt_rate(r['cycles_per_sec']):>9} | {spd:>6.2f}x{extra}"
+            f"{fmt_rate(r['cycles_per_sec']):>9} | {spd:>7.2f}x{extra}"
         )
 
       all_results[bench] = {
@@ -137,13 +153,15 @@ def main():
   md_lines = [
       "# PyMTL3 C++ Simulation Engine Benchmark Results",
       "",
-      f"- **Environment**: Python {platform.python_version()}, {platform.machine()}, {platform.platform()}",
+      f"- **Environment**: Python {platform.python_version()}, {platform.machine()}, {platform.platform()}"
+      + (f", {vl_ver}" if vl_ver else ""),
       f"- **Repeats**: median of {args.repeats} runs per configuration (isolated subprocesses, bit-exact signature verified across all engines)",
+      "- **Verilator path (`py-verilator`)**: original PyMTL3 `VerilogTranslationImportPass` (`fast=True`, `-O3`) + `DefaultPassGroup` + `PythonBits`",
       "",
       "## Simulation Throughput (Cycles / Second & Speedup vs `py-default`)",
       "",
-      "| Benchmark | Type | Cycles | `py-default` | `py-mamba` | `cpp-runtime` (zero-JIT) | `cpp-compiled` (`sim_tick`) | `cpp-compiled` (`sim_tick_n`) |",
-      "|---|---|---:|---:|---:|---:|---:|---:|",
+      "| Benchmark | Type | Cycles | `py-default` | `py-mamba` | `py-verilator` (-O3) | `cpp-runtime` (zero-JIT) | `cpp-compiled` (`sim_tick`) | `cpp-compiled` (`sim_tick_n`) |",
+      "|---|---|---:|---:|---:|---:|---:|---:|---:|",
   ]
 
   for bench, data in all_results.items():
@@ -159,24 +177,27 @@ def main():
 
     md_lines.append(
         f"| `{bench}` | {data['kind']} | {engs['py-default']['cycles']:,} "
-        f"| {fmt_rate(base)} (1.0x) | {cell('py-mamba')} | {cell('cpp-runtime')} "
-        f"| {cell('cpp-compiled')} | {cell('cpp-compiled-batch')} |"
+        f"| {fmt_rate(base)} (1.0x) | {cell('py-mamba')} | {cell('py-verilator')} "
+        f"| {cell('cpp-runtime')} | {cell('cpp-compiled')} | {cell('cpp-compiled-batch')} |"
     )
 
   md_lines += [
       "",
       "## Elaboration + Scheduling + Compilation (`apply()`) Latency",
       "",
-      "| Benchmark | `py-default` apply | `cpp-runtime` apply | `cpp-compiled` (cold JIT) | `cpp-compiled` (cached) | RTL Blocks Compiled |",
-      "|---|---:|---:|---:|---:|---:|",
+      "| Benchmark | `py-default` | `py-verilator` (cold) | `py-verilator` (cached) | `cpp-runtime` | `cpp-compiled` (cold) | `cpp-compiled` (cached) | RTL Blocks Compiled |",
+      "|---|---:|---:|---:|---:|---:|---:|---:|",
   ]
 
   for bench, data in all_results.items():
     engs = data["engines"]
     st = engs["cpp-compiled"]["cpp_stats"]
     tot_b = st["compiled_blocks"] + st["python_blocks"]
+    vl_cold = f"{engs['py-verilator']['cold_apply_ms']:.0f} ms" if "py-verilator" in engs else "—"
+    vl_warm = f"{engs['py-verilator']['warm_apply_ms']:.1f} ms" if "py-verilator" in engs else "—"
     md_lines.append(
         f"| `{bench}` | {engs['py-default']['warm_apply_ms']:.1f} ms "
+        f"| {vl_cold} | {vl_warm} "
         f"| {engs['cpp-runtime']['warm_apply_ms']:.1f} ms "
         f"| {engs['cpp-compiled']['cold_apply_ms']:.1f} ms "
         f"| {engs['cpp-compiled']['warm_apply_ms']:.1f} ms "

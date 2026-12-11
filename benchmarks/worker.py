@@ -19,14 +19,19 @@ if REPO_ROOT not in sys.path:
   sys.path.insert(0, REPO_ROOT)
 
 from pymtl3 import DefaultPassGroup
+from pymtl3.passes.backends.verilog import (
+    VerilogTranslationImportPass,
+    VerilogVerilatorImportPass,
+)
 from pymtl3.passes.mamba import Mamba2020
 from pymtl3.passes.sim_cpp import CppCompiledPassGroup, CppSimPassGroup
+from pymtl3.stdlib.test_utils.test_helpers import finalize_verilator
 
 from benchmarks.models import build_benchmark
 
 
 def get_pass_group(engine, cache_dir=None):
-  if engine == "py-default":
+  if engine in ("py-default", "py-verilator"):
     return DefaultPassGroup(linetrace=False)
   if engine == "py-mamba":
     return Mamba2020(print_line_trace=False)
@@ -41,82 +46,105 @@ def run_once(bench_name, engine, cycles_override, cache_dir=None):
   kind, factory, default_cycles, _supports_mamba, _desc = build_benchmark(bench_name)
 
   gc.collect()
-  t_elab0 = time.perf_counter()
-  if kind == "pure_rtl":
-    model = factory()
-    pg = get_pass_group(engine, cache_dir=cache_dir)
-    model.apply(pg)
-    t_elab1 = time.perf_counter()
+  old_cwd = os.getcwd()
+  if engine == "py-verilator":
+    vl_dir = os.path.join(cache_dir or "/tmp", f"verilator_{bench_name}")
+    os.makedirs(vl_dir, exist_ok=True)
+    os.chdir(vl_dir)
 
-    cycles = cycles_override if cycles_override is not None else default_cycles
-    model.sim_reset()
+  try:
+    t_elab0 = time.perf_counter()
+    if kind == "pure_rtl":
+      model = factory()
+      if engine == "py-verilator":
+        model.elaborate()
+        model.set_metadata(VerilogTranslationImportPass.enable, True)
+        model.set_metadata(VerilogVerilatorImportPass.fast, True)
+        model = VerilogTranslationImportPass()(model)
+      pg = get_pass_group(engine, cache_dir=cache_dir)
+      model.apply(pg)
+      t_elab1 = time.perf_counter()
 
-    t0 = time.perf_counter()
-    if engine == "cpp-compiled-batch":
-      model.sim_tick_n(cycles)
-    else:
+      cycles = cycles_override if cycles_override is not None else default_cycles
+      model.sim_reset()
+
+      t0 = time.perf_counter()
+      if engine == "cpp-compiled-batch":
+        model.sim_tick_n(cycles)
+      else:
+        tick = model.sim_tick
+        for _ in range(cycles):
+          tick()
+      t1 = time.perf_counter()
+
+      sig = int(model.sig_out)
+      stats = getattr(model._sim, "cpp_stats", None)
+      if engine == "py-verilator":
+        finalize_verilator(model)
+      return {
+          "apply_ms": (t_elab1 - t_elab0) * 1000.0,
+          "sim_ms": (t1 - t0) * 1000.0,
+          "cycles": cycles,
+          "cycles_per_sec": cycles / (t1 - t0),
+          "signature": f"0x{sig:08x}",
+          "verified": True,
+          "cpp_stats": stats,
+      }
+
+    elif kind == "proc":
+      model, ubmark = factory()
+      mem_image = ubmark.gen_mem_image()
+      if engine == "py-verilator":
+        model.elaborate()
+        model.proc.set_metadata(VerilogTranslationImportPass.enable, True)
+        model.proc.set_metadata(VerilogVerilatorImportPass.fast, True)
+        model = VerilogTranslationImportPass()(model)
+      pg = get_pass_group(engine, cache_dir=cache_dir)
+      model.apply(pg)
+      t_elab1 = time.perf_counter()
+
+      model.load(mem_image)
+      model.sim_reset()
+
+      t0 = time.perf_counter()
       tick = model.sim_tick
-      for _ in range(cycles):
+      done = model.done
+      cyc_fn = model.sim_cycle_count
+      while not done() and cyc_fn() < 20000:
         tick()
-    t1 = time.perf_counter()
+      t1 = time.perf_counter()
 
-    sig = int(model.sig_out)
-    stats = getattr(model._sim, "cpp_stats", None)
-    return {
-        "apply_ms": (t_elab1 - t_elab0) * 1000.0,
-        "sim_ms": (t1 - t0) * 1000.0,
-        "cycles": cycles,
-        "cycles_per_sec": cycles / (t1 - t0),
-        "signature": f"0x{sig:08x}",
-        "verified": True,
-        "cpp_stats": stats,
-    }
+      cycles = cyc_fn()
+      # Suppress ubmark.verify stdout
+      import io, contextlib
+      with contextlib.redirect_stdout(io.StringIO()):
+        ok = bool(ubmark.verify(model.mem.mem.mem))
+      # Compute deterministic memory hash for cross-engine signature check
+      import hashlib
+      raw_mem = model.mem.mem.mem
+      if isinstance(raw_mem, (bytes, bytearray, memoryview)):
+        sig_hex = hashlib.sha256(bytes(raw_mem)).hexdigest()[:16]
+      else:
+        sig_val = 0
+        for addr, val in sorted(raw_mem.items()):
+          sig_val = ((sig_val * 1315423911) ^ (int(addr) << 8) ^ int(val)) & 0xffffffff
+        sig_hex = f"{sig_val:08x}"
+      stats = getattr(model._sim, "cpp_stats", None)
+      if engine == "py-verilator":
+        finalize_verilator(model)
+      return {
+          "apply_ms": (t_elab1 - t_elab0) * 1000.0,
+          "sim_ms": (t1 - t0) * 1000.0,
+          "cycles": cycles,
+          "cycles_per_sec": cycles / (t1 - t0),
+          "signature": f"0x{sig_hex}:{cycles}",
+          "verified": ok,
+          "cpp_stats": stats,
+      }
 
-  elif kind == "proc":
-    model, ubmark = factory()
-    mem_image = ubmark.gen_mem_image()
-    pg = get_pass_group(engine, cache_dir=cache_dir)
-    model.apply(pg)
-    t_elab1 = time.perf_counter()
-
-    model.load(mem_image)
-    model.sim_reset()
-
-    t0 = time.perf_counter()
-    tick = model.sim_tick
-    done = model.done
-    cyc_fn = model.sim_cycle_count
-    while not done() and cyc_fn() < 20000:
-      tick()
-    t1 = time.perf_counter()
-
-    cycles = cyc_fn()
-    # Suppress ubmark.verify stdout
-    import io, contextlib
-    with contextlib.redirect_stdout(io.StringIO()):
-      ok = bool(ubmark.verify(model.mem.mem.mem))
-    # Compute deterministic memory hash for cross-engine signature check
-    import hashlib
-    raw_mem = model.mem.mem.mem
-    if isinstance(raw_mem, (bytes, bytearray, memoryview)):
-      sig_hex = hashlib.sha256(bytes(raw_mem)).hexdigest()[:16]
-    else:
-      sig_val = 0
-      for addr, val in sorted(raw_mem.items()):
-        sig_val = ((sig_val * 1315423911) ^ (int(addr) << 8) ^ int(val)) & 0xffffffff
-      sig_hex = f"{sig_val:08x}"
-    stats = getattr(model._sim, "cpp_stats", None)
-    return {
-        "apply_ms": (t_elab1 - t_elab0) * 1000.0,
-        "sim_ms": (t1 - t0) * 1000.0,
-        "cycles": cycles,
-        "cycles_per_sec": cycles / (t1 - t0),
-        "signature": f"0x{sig_hex}:{cycles}",
-        "verified": ok,
-        "cpp_stats": stats,
-    }
-
-  raise ValueError(f"Unknown benchmark kind: {kind}")
+    raise ValueError(f"Unknown benchmark kind: {kind}")
+  finally:
+    os.chdir(old_cwd)
 
 
 def main():
