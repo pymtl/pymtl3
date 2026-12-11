@@ -1,0 +1,613 @@
+{
+  "pipeline_64": {
+    "description": "Pure RTL 64-stage 32-bit ALU pipeline + LFSR + CRC",
+    "kind": "pure_rtl",
+    "signature": "0x2faaf484",
+    "engines": {
+      "py-default": {
+        "bench": "pipeline_64",
+        "engine": "py-default",
+        "cycles": 20000,
+        "cold_apply_ms": 11.87,
+        "warm_apply_ms": 9.95,
+        "sim_ms": 6163.737,
+        "cycles_per_sec": 3244.8,
+        "signature": "0x2faaf484",
+        "verified": true,
+        "cpp_stats": null
+      },
+      "py-mamba": {
+        "bench": "pipeline_64",
+        "engine": "py-mamba",
+        "cycles": 20000,
+        "cold_apply_ms": 19.16,
+        "warm_apply_ms": 17.58,
+        "sim_ms": 6026.043,
+        "cycles_per_sec": 3318.9,
+        "signature": "0x2faaf484",
+        "verified": true,
+        "cpp_stats": null
+      },
+      "cpp-runtime": {
+        "bench": "pipeline_64",
+        "engine": "cpp-runtime",
+        "cycles": 20000,
+        "cold_apply_ms": 10.77,
+        "warm_apply_ms": 9.32,
+        "sim_ms": 398.623,
+        "cycles_per_sec": 50172.8,
+        "signature": "0x2faaf484",
+        "verified": true,
+        "cpp_stats": {
+          "mode": "runtime",
+          "compiled_blocks": 0,
+          "python_blocks": 129,
+          "flip_bits": 66
+        }
+      },
+      "cpp-compiled": {
+        "bench": "pipeline_64",
+        "engine": "cpp-compiled",
+        "cycles": 20000,
+        "cold_apply_ms": 296.58,
+        "warm_apply_ms": 11.16,
+        "sim_ms": 2.369,
+        "cycles_per_sec": 8441935.6,
+        "signature": "0x2faaf484",
+        "verified": true,
+        "cpp_stats": {
+          "mode": "compiled",
+          "compiled_blocks": 129,
+          "python_blocks": 0,
+          "failed_reasons": {},
+          "signal_slots": 131,
+          "flip_bits": 66,
+          "tick_segments": 5,
+          "freshly_compiled": true
+        }
+      },
+      "cpp-compiled-batch": {
+        "bench": "pipeline_64",
+        "engine": "cpp-compiled-batch",
+        "cycles": 20000,
+        "cold_apply_ms": 13.6,
+        "warm_apply_ms": 11.82,
+        "sim_ms": 2.094,
+        "cycles_per_sec": 9550528.7,
+        "signature": "0x2faaf484",
+        "verified": true,
+        "cpp_stats": {
+          "mode": "compiled",
+          "compiled_blocks": 129,
+          "python_blocks": 0,
+          "failed_reasons": {},
+          "signal_slots": 131,
+          "flip_bits": 66,
+          "tick_segments": 5,
+          "freshly_compiled": false
+        }
+      }
+    }
+  },
+  "systolic_4x4": {
+    "description": "Pure RTL 4x4 32-bit systolic MAC array (16 PEs)",
+    "kind": "pure_rtl",
+    "signature": "0xe8a89a6d",
+    "engines": {
+      "py-default": {
+        "bench": "systolic_4x4",
+        "engine": "py-default",
+        "cycles": 20000,
+        "cold_apply_ms": 4.64,
+        "warm_apply_ms": 2.78,
+        "sim_ms": 963.459,
+        "cycles_per_sec": 20758.5,
+        "signature": "0xe8a89a6d",
+        "verified": true,
+        "cpp_stats": null
+      },
+      "py-mamba": {
+        "bench": "systolic_4x4",
+        "engine": "py-mamba",
+        "cycles": 20000,
+        "cold_apply_ms": 6.57,
+        "warm_apply_ms": 4.96,
+        "sim_ms": 891.352,
+        "cycles_per_sec": 22437.8,
+        "signature": "0xe8a89a6d",
+        "verified": true,
+        "cpp_stats": null
+      },
+      "cpp-runtime": {
+        "bench": "systolic_4x4",
+        "engine": "cpp-runtime",
+        "cycles": 20000,
+        "cold_apply_ms": 4.34,
+        "warm_apply_ms": 2.49,
+        "sim_ms": 143.421,
+        "cycles_per_sec": 139449.6,
+        "signature": "0xe8a89a6d",
+        "verified": true,
+        "cpp_stats": {
+          "mode": "runtime",
+          "compiled_blocks": 0,
+          "python_blocks": 34,
+          "flip_bits": 56
+        }
+      },
+      "cpp-compiled": {
+        "bench": "systolic_4x4",
+        "engine": "cpp-compiled",
+        "cycles": 20000,
+        "cold_apply_ms": 163.41,
+        "warm_apply_ms": 3.23,
+        "sim_ms": 1.947,
+        "cycles_per_sec": 10274635.8,
+        "signature": "0xe8a89a6d",
+        "verified": true,
+        "cpp_stats": {
+          "mode": "compiled",
+          "compiled_blocks": 34,
+          "python_blocks": 0,
+          "failed_reasons": {},
+          "signal_slots": 74,
+          "flip_bits": 56,
+          "tick_segments": 5,
+          "freshly_compiled": true
+        }
+      },
+      "cpp-compiled-batch": {
+        "bench": "systolic_4x4",
+        "engine": "cpp-compiled-batch",
+        "cycles": 20000,
+        "cold_apply_ms": 5.31,
+        "warm_apply_ms": 3.26,
+        "sim_ms": 1.582,
+        "cycles_per_sec": 12641552.0,
+        "signature": "0xe8a89a6d",
+        "verified": true,
+        "cpp_stats": {
+          "mode": "compiled",
+          "compiled_blocks": 34,
+          "python_blocks": 0,
+          "failed_reasons": {},
+          "signal_slots": 74,
+          "flip_bits": 56,
+          "tick_segments": 5,
+          "freshly_compiled": false
+        }
+      }
+    }
+  },
+  "checksum_rtl": {
+    "description": "Pure RTL 128-bit ChecksumRTL (8 StepUnits + PipeQueue)",
+    "kind": "pure_rtl",
+    "signature": "0x483ab63e",
+    "engines": {
+      "py-default": {
+        "bench": "checksum_rtl",
+        "engine": "py-default",
+        "cycles": 20000,
+        "cold_apply_ms": 4.96,
+        "warm_apply_ms": 2.8,
+        "sim_ms": 1390.068,
+        "cycles_per_sec": 14387.8,
+        "signature": "0x483ab63e",
+        "verified": true,
+        "cpp_stats": null
+      },
+      "py-mamba": {
+        "bench": "checksum_rtl",
+        "engine": "py-mamba",
+        "cycles": 20000,
+        "cold_apply_ms": 6.87,
+        "warm_apply_ms": 4.41,
+        "sim_ms": 1303.826,
+        "cycles_per_sec": 15339.5,
+        "signature": "0x483ab63e",
+        "verified": true,
+        "cpp_stats": null
+      },
+      "cpp-runtime": {
+        "bench": "checksum_rtl",
+        "engine": "cpp-runtime",
+        "cycles": 20000,
+        "cold_apply_ms": 4.55,
+        "warm_apply_ms": 2.46,
+        "sim_ms": 96.682,
+        "cycles_per_sec": 206864.2,
+        "signature": "0x483ab63e",
+        "verified": true,
+        "cpp_stats": {
+          "mode": "runtime",
+          "compiled_blocks": 0,
+          "python_blocks": 15,
+          "flip_bits": 4
+        }
+      },
+      "cpp-compiled": {
+        "bench": "checksum_rtl",
+        "engine": "cpp-compiled",
+        "cycles": 20000,
+        "cold_apply_ms": 132.38,
+        "warm_apply_ms": 3.01,
+        "sim_ms": 1.794,
+        "cycles_per_sec": 11147750.2,
+        "signature": "0x483ab63e",
+        "verified": true,
+        "cpp_stats": {
+          "mode": "compiled",
+          "compiled_blocks": 15,
+          "python_blocks": 0,
+          "failed_reasons": {},
+          "signal_slots": 43,
+          "flip_bits": 4,
+          "tick_segments": 5,
+          "freshly_compiled": true
+        }
+      },
+      "cpp-compiled-batch": {
+        "bench": "checksum_rtl",
+        "engine": "cpp-compiled-batch",
+        "cycles": 20000,
+        "cold_apply_ms": 5.04,
+        "warm_apply_ms": 2.86,
+        "sim_ms": 1.449,
+        "cycles_per_sec": 13799051.8,
+        "signature": "0x483ab63e",
+        "verified": true,
+        "cpp_stats": {
+          "mode": "compiled",
+          "compiled_blocks": 15,
+          "python_blocks": 0,
+          "failed_reasons": {},
+          "signal_slots": 43,
+          "flip_bits": 4,
+          "tick_segments": 5,
+          "freshly_compiled": false
+        }
+      }
+    }
+  },
+  "scc_arbiter_ring": {
+    "description": "Pure RTL 16-node combinational SCC feedback ring",
+    "kind": "pure_rtl",
+    "signature": "0x00029810",
+    "engines": {
+      "py-default": {
+        "bench": "scc_arbiter_ring",
+        "engine": "py-default",
+        "cycles": 10000,
+        "cold_apply_ms": 4.09,
+        "warm_apply_ms": 2.06,
+        "sim_ms": 3212.717,
+        "cycles_per_sec": 3112.6,
+        "signature": "0x00029810",
+        "verified": true,
+        "cpp_stats": null
+      },
+      "py-mamba": {
+        "bench": "scc_arbiter_ring",
+        "engine": "py-mamba",
+        "cycles": 10000,
+        "cold_apply_ms": 4.78,
+        "warm_apply_ms": 3.26,
+        "sim_ms": 2823.244,
+        "cycles_per_sec": 3542.0,
+        "signature": "0x00029810",
+        "verified": true,
+        "cpp_stats": null
+      },
+      "cpp-runtime": {
+        "bench": "scc_arbiter_ring",
+        "engine": "cpp-runtime",
+        "cycles": 10000,
+        "cold_apply_ms": 3.26,
+        "warm_apply_ms": 1.72,
+        "sim_ms": 303.658,
+        "cycles_per_sec": 32931.8,
+        "signature": "0x00029810",
+        "verified": true,
+        "cpp_stats": {
+          "mode": "runtime",
+          "compiled_blocks": 0,
+          "python_blocks": 18,
+          "flip_bits": 2
+        }
+      },
+      "cpp-compiled": {
+        "bench": "scc_arbiter_ring",
+        "engine": "cpp-compiled",
+        "cycles": 10000,
+        "cold_apply_ms": 104.15,
+        "warm_apply_ms": 2.19,
+        "sim_ms": 1.531,
+        "cycles_per_sec": 6533454.1,
+        "signature": "0x00029810",
+        "verified": true,
+        "cpp_stats": {
+          "mode": "compiled",
+          "compiled_blocks": 18,
+          "python_blocks": 0,
+          "failed_reasons": {},
+          "signal_slots": 35,
+          "flip_bits": 2,
+          "tick_segments": 5,
+          "freshly_compiled": true
+        }
+      },
+      "cpp-compiled-batch": {
+        "bench": "scc_arbiter_ring",
+        "engine": "cpp-compiled-batch",
+        "cycles": 10000,
+        "cold_apply_ms": 3.93,
+        "warm_apply_ms": 2.25,
+        "sim_ms": 1.338,
+        "cycles_per_sec": 7475473.1,
+        "signature": "0x00029810",
+        "verified": true,
+        "cpp_stats": {
+          "mode": "compiled",
+          "compiled_blocks": 18,
+          "python_blocks": 0,
+          "failed_reasons": {},
+          "signal_slots": 35,
+          "flip_bits": 2,
+          "tick_segments": 5,
+          "freshly_compiled": false
+        }
+      }
+    }
+  },
+  "proc_rtl_vvadd": {
+    "description": "Hybrid RTL+CL 5-stage RISC-V ProcRTL running vvadd",
+    "kind": "proc",
+    "signature": "0xfe5e7dab6f71171e:1213",
+    "engines": {
+      "py-default": {
+        "bench": "proc_rtl_vvadd",
+        "engine": "py-default",
+        "cycles": 1213,
+        "cold_apply_ms": 28.97,
+        "warm_apply_ms": 13.72,
+        "sim_ms": 219.474,
+        "cycles_per_sec": 5526.9,
+        "signature": "0xfe5e7dab6f71171e:1213",
+        "verified": true,
+        "cpp_stats": null
+      },
+      "py-mamba": {
+        "bench": "proc_rtl_vvadd",
+        "engine": "py-mamba",
+        "cycles": 1213,
+        "cold_apply_ms": 34.06,
+        "warm_apply_ms": 19.68,
+        "sim_ms": 209.401,
+        "cycles_per_sec": 5792.7,
+        "signature": "0xfe5e7dab6f71171e:1213",
+        "verified": true,
+        "cpp_stats": null
+      },
+      "cpp-runtime": {
+        "bench": "proc_rtl_vvadd",
+        "engine": "cpp-runtime",
+        "cycles": 1213,
+        "cold_apply_ms": 27.02,
+        "warm_apply_ms": 12.6,
+        "sim_ms": 48.958,
+        "cycles_per_sec": 24776.2,
+        "signature": "0xfe5e7dab6f71171e:1213",
+        "verified": true,
+        "cpp_stats": {
+          "mode": "runtime",
+          "compiled_blocks": 0,
+          "python_blocks": 97,
+          "flip_bits": 107
+        }
+      },
+      "cpp-compiled": {
+        "bench": "proc_rtl_vvadd",
+        "engine": "cpp-compiled",
+        "cycles": 1213,
+        "cold_apply_ms": 303.75,
+        "warm_apply_ms": 15.65,
+        "sim_ms": 25.835,
+        "cycles_per_sec": 46951.7,
+        "signature": "0xfe5e7dab6f71171e:1213",
+        "verified": true,
+        "cpp_stats": {
+          "mode": "compiled",
+          "compiled_blocks": 79,
+          "python_blocks": 18,
+          "failed_reasons": {
+            "up_clear": "Unsupported Assign target: Attribute",
+            "up_clear_trace": "Unsupported Assign target: Attribute",
+            "up_delay": "unsupported resolved object: <class 'collections.deque'>",
+            "up_mem": "unsupported call: s.mem.req_qs[0].deq.rdy",
+            "up_src_send": "Unsupported AugAssign op: Sub",
+            "up_sink_count": "unsupported resolved object: <class 'str'>",
+            "up_recv_rtl_rdy": "Unsupported Assign target: Attribute",
+            "up_send_cl": "Unsupported Assign target: Attribute",
+            "up_send_rtl": "unsupported resolved object: <class 'NoneType'>"
+          },
+          "signal_slots": 279,
+          "flip_bits": 107,
+          "tick_segments": 31,
+          "freshly_compiled": true
+        }
+      }
+    }
+  },
+  "proc_cl_vvadd": {
+    "description": "Pure CL RISC-V ProcCL + MagicMemoryCL running vvadd",
+    "kind": "proc",
+    "signature": "0xfe5e7dab6f71171e:1212",
+    "engines": {
+      "py-default": {
+        "bench": "proc_cl_vvadd",
+        "engine": "py-default",
+        "cycles": 1212,
+        "cold_apply_ms": 13.68,
+        "warm_apply_ms": 4.81,
+        "sim_ms": 69.369,
+        "cycles_per_sec": 17471.9,
+        "signature": "0xfe5e7dab6f71171e:1212",
+        "verified": true,
+        "cpp_stats": null
+      },
+      "py-mamba": {
+        "bench": "proc_cl_vvadd",
+        "engine": "py-mamba",
+        "cycles": 1212,
+        "cold_apply_ms": 16.16,
+        "warm_apply_ms": 7.16,
+        "sim_ms": 52.719,
+        "cycles_per_sec": 22989.9,
+        "signature": "0xfe5e7dab6f71171e:1212",
+        "verified": true,
+        "cpp_stats": null
+      },
+      "cpp-runtime": {
+        "bench": "proc_cl_vvadd",
+        "engine": "cpp-runtime",
+        "cycles": 1212,
+        "cold_apply_ms": 13.42,
+        "warm_apply_ms": 4.42,
+        "sim_ms": 36.787,
+        "cycles_per_sec": 32946.2,
+        "signature": "0xfe5e7dab6f71171e:1212",
+        "verified": true,
+        "cpp_stats": {
+          "mode": "runtime",
+          "compiled_blocks": 0,
+          "python_blocks": 24,
+          "flip_bits": 10
+        }
+      },
+      "cpp-compiled": {
+        "bench": "proc_cl_vvadd",
+        "engine": "cpp-compiled",
+        "cycles": 1212,
+        "cold_apply_ms": 106.3,
+        "warm_apply_ms": 5.16,
+        "sim_ms": 34.347,
+        "cycles_per_sec": 35286.9,
+        "signature": "0xfe5e7dab6f71171e:1212",
+        "verified": true,
+        "cpp_stats": {
+          "mode": "compiled",
+          "compiled_blocks": 9,
+          "python_blocks": 15,
+          "failed_reasons": {
+            "up_clear": "Unsupported Assign target: Attribute",
+            "up_clear_trace": "Unsupported Assign target: Attribute",
+            "up_delay": "unsupported resolved object: <class 'collections.deque'>",
+            "up_mem": "unsupported call: s.mem.req_qs[0].deq.rdy",
+            "up_src_send": "Unsupported AugAssign op: Sub",
+            "up_sink_count": "unsupported resolved object: <class 'str'>",
+            "up_recv_rtl_rdy": "Unsupported Assign target: Attribute",
+            "up_send_cl": "Unsupported Assign target: Attribute",
+            "W": "Unsupported Assign target: Attribute",
+            "DXM": "Unsupported Assign target: Attribute",
+            "F": "Unsupported Assign target: Attribute",
+            "up_send_rtl": "unsupported resolved object: <class 'NoneType'>"
+          },
+          "signal_slots": 31,
+          "flip_bits": 10,
+          "tick_segments": 22,
+          "freshly_compiled": true
+        }
+      }
+    }
+  },
+  "large_netlist_1000": {
+    "description": "Large-scale 1,000-stage register+adder chain (2000 blocks)",
+    "kind": "pure_rtl",
+    "signature": "0x00000fa1",
+    "engines": {
+      "py-default": {
+        "bench": "large_netlist_1000",
+        "engine": "py-default",
+        "cycles": 2000,
+        "cold_apply_ms": 103.47,
+        "warm_apply_ms": 102.57,
+        "sim_ms": 3946.663,
+        "cycles_per_sec": 506.8,
+        "signature": "0x00000fa1",
+        "verified": true,
+        "cpp_stats": null
+      },
+      "py-mamba": {
+        "bench": "large_netlist_1000",
+        "engine": "py-mamba",
+        "cycles": 2000,
+        "cold_apply_ms": 180.29,
+        "warm_apply_ms": 172.54,
+        "sim_ms": 3946.969,
+        "cycles_per_sec": 506.7,
+        "signature": "0x00000fa1",
+        "verified": true,
+        "cpp_stats": null
+      },
+      "cpp-runtime": {
+        "bench": "large_netlist_1000",
+        "engine": "cpp-runtime",
+        "cycles": 2000,
+        "cold_apply_ms": 94.4,
+        "warm_apply_ms": 106.25,
+        "sim_ms": 918.263,
+        "cycles_per_sec": 2178.0,
+        "signature": "0x00000fa1",
+        "verified": true,
+        "cpp_stats": {
+          "mode": "runtime",
+          "compiled_blocks": 0,
+          "python_blocks": 2001,
+          "flip_bits": 1001
+        }
+      },
+      "cpp-compiled": {
+        "bench": "large_netlist_1000",
+        "engine": "cpp-compiled",
+        "cycles": 2000,
+        "cold_apply_ms": 7768.26,
+        "warm_apply_ms": 126.42,
+        "sim_ms": 9.112,
+        "cycles_per_sec": 219481.7,
+        "signature": "0x00000fa1",
+        "verified": true,
+        "cpp_stats": {
+          "mode": "compiled",
+          "compiled_blocks": 2001,
+          "python_blocks": 0,
+          "failed_reasons": {},
+          "signal_slots": 2002,
+          "flip_bits": 1001,
+          "tick_segments": 5,
+          "freshly_compiled": true
+        }
+      },
+      "cpp-compiled-batch": {
+        "bench": "large_netlist_1000",
+        "engine": "cpp-compiled-batch",
+        "cycles": 2000,
+        "cold_apply_ms": 116.33,
+        "warm_apply_ms": 129.02,
+        "sim_ms": 9.675,
+        "cycles_per_sec": 206716.6,
+        "signature": "0x00000fa1",
+        "verified": true,
+        "cpp_stats": {
+          "mode": "compiled",
+          "compiled_blocks": 2001,
+          "python_blocks": 0,
+          "failed_reasons": {},
+          "signal_slots": 2002,
+          "flip_bits": 1001,
+          "tick_segments": 5,
+          "freshly_compiled": false
+        }
+      }
+    }
+  }
+}

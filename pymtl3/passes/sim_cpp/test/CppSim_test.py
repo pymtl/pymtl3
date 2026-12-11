@@ -1,0 +1,385 @@
+"""
+========================================================================
+CppSim_test.py
+========================================================================
+Comprehensive correctness and equivalence tests for CppSimPassGroup and
+CppCompiledPassGroup vs PyMTL3's original DefaultPassGroup.
+"""
+import pytest
+
+from pymtl3 import *
+from pymtl3.dsl.errors import UpblkCyclicError
+from pymtl3.passes.sim_cpp import (
+    CppCompiledPassGroup,
+    CppGenDAGPass,
+    CppPrepareSimPass,
+    CppSchedulePass,
+    CppSimPassGroup,
+)
+
+from examples.ex02_cksum.ChecksumFL import checksum
+from examples.ex02_cksum.ChecksumRTL import ChecksumRTL
+from examples.ex02_cksum.utils import words_to_b128
+from examples.ex03_proc.NullXcel import NullXcelRTL
+from examples.ex03_proc.ProcCL import ProcCL
+from examples.ex03_proc.ProcRTL import ProcRTL
+from examples.ex03_proc.test.harness import TestHarness
+from examples.ex03_proc.ubmark.proc_ubmark_cksum_roll import ubmark_cksum_roll
+from examples.ex03_proc.ubmark.proc_ubmark_vvadd_opt import ubmark_vvadd_opt
+from examples.ex03_proc.ubmark.proc_ubmark_vvadd_unopt import ubmark_vvadd_unopt
+
+
+PASS_GROUPS = [CppSimPassGroup, CppCompiledPassGroup]
+
+
+@pytest.mark.parametrize("pg_cls", PASS_GROUPS)
+def test_false_cyclic_dependency_and_hybrid_scc(pg_cls):
+  class Top(Component):
+    def construct(s):
+      s.a = Wire(32)
+      s.b = Wire(32)
+      s.c = Wire(32)
+      s.d = Wire(32)
+      s.e = Wire(32)
+      s.f = Wire(32)
+      s.g = Wire(32)
+      s.h = Wire(32)
+      s.i = Wire(32)
+      s.j = Wire(32)
+
+      @update
+      def up1():
+        s.a @= 10 + s.i
+        s.b @= s.d + 1
+
+      @update
+      def up2():
+        s.c @= s.a + 1
+        s.e @= s.d + 1
+
+      @update
+      def up3():
+        s.d @= s.c + 1
+
+      @update
+      def up4():
+        s.f @= s.d + 1
+
+      @update
+      def up5():
+        s.g @= s.c + 1
+        s.h @= s.j + 1
+
+      @update
+      def up6():
+        s.i @= s.i + 1
+
+      @update
+      def up7():
+        s.j @= s.g + 1
+
+  ref = Top()
+  ref.apply(DefaultPassGroup())
+  ref.sim_reset()
+
+  dut = Top()
+  dut.apply(pg_cls())
+  dut.sim_reset()
+
+  for _ in range(10):
+    ref.sim_tick()
+    dut.sim_tick()
+    for name in ("a", "b", "c", "d", "e", "f", "g", "h", "i", "j"):
+      assert getattr(dut, name) == getattr(ref, name)
+
+
+@pytest.mark.parametrize("pg_cls", PASS_GROUPS)
+def test_pure_rtl_combinational_loop_error(pg_cls):
+  class Top(Component):
+    def construct(s):
+      s.b = Wire(32)
+      s.c = Wire(32)
+      s.d = Wire(32)
+
+      @update
+      def up1():
+        s.b @= s.d + 1
+
+      @update
+      def up2():
+        s.c @= s.b + 1
+
+      @update
+      def up3():
+        s.d @= s.c + 1
+
+  dut = Top()
+  dut.apply(pg_cls())
+  with pytest.raises(UpblkCyclicError):
+    dut.sim_reset()
+
+
+@pytest.mark.parametrize("pg_cls", PASS_GROUPS)
+def test_sequential_break_loop(pg_cls):
+  class Top(Component):
+    def construct(s):
+      s.b = Wire(Bits32)
+      s.c = Wire(Bits32)
+
+      @update
+      def up1():
+        s.b @= s.c + 1
+
+      @update_ff
+      def up2():
+        if s.reset:
+          s.c <<= 0
+        else:
+          s.c <<= s.b + 1
+
+  ref = Top()
+  ref.apply(DefaultPassGroup())
+  ref.sim_reset()
+
+  dut = Top()
+  dut.apply(pg_cls())
+  dut.sim_reset()
+
+  for _ in range(20):
+    ref.sim_tick()
+    dut.sim_tick()
+    assert dut.b == ref.b
+    assert dut.c == ref.c
+  assert dut.c == 40
+
+
+@pytest.mark.parametrize("pg_cls", PASS_GROUPS)
+def test_very_deep_dag_2000(pg_cls):
+  class Inner(Component):
+    def construct(s):
+      s.in_ = InPort(32)
+      s.out = OutPort(32)
+
+      @update
+      def up():
+        s.out @= s.in_ + 1
+
+  class Top(Component):
+    def construct(s, N=2000):
+      s.in_ = InPort(32)
+      s.out = OutPort(32)
+      s.inners = [Inner() for _ in range(N)]
+      s.inners[0].in_ //= s.in_
+      for i in range(N - 1):
+        s.inners[i].out //= s.inners[i + 1].in_
+      s.out //= s.inners[-1].out
+
+  dut = Top(N=2000)
+  dut.apply(pg_cls())
+  dut.sim_reset()
+  dut.in_ @= 42
+  dut.sim_eval_combinational()
+  assert dut.out == 2042
+  dut.sim_tick()
+  assert dut.out == 2042
+
+
+@pytest.mark.parametrize("pg_cls", PASS_GROUPS)
+def test_bitstruct_and_nested_list_fields(pg_cls):
+  @bitstruct
+  class SomeMsgA:
+    a: [Bits8, Bits8]
+    b: [Bits32, Bits32]
+
+  @bitstruct
+  class SomeMsgB:
+    msg_a: [SomeMsgA, SomeMsgA]
+    b: [Bits32, Bits32]
+
+  class Top(Component):
+    def construct(s):
+      s.struct = [Wire(SomeMsgB) for _ in range(2)]
+      s.a = Wire(32)
+      s.b = Wire(32)
+
+      @update
+      def up_out():
+        s.struct[0].msg_a[1].b[1] @= 8
+        s.struct[1].msg_a[0].b[0] @= 13
+        s.b @= s.a + 1
+
+      @update
+      def up_abcd():
+        s.a @= s.struct[0].msg_a[1].b[1] + s.struct[1].msg_a[0].b[0]
+
+  dut = Top()
+  dut.apply(pg_cls())
+  dut.sim_reset()
+  dut.sim_tick()
+  assert dut.a == 21
+  assert dut.b == 22
+
+
+@pytest.mark.parametrize("pg_cls", PASS_GROUPS)
+def test_const_connect_nested_struct(pg_cls):
+  @bitstruct
+  class SomeMsg1:
+    a: Bits8
+    b: Bits32
+
+  @bitstruct
+  class SomeMsg2:
+    a: SomeMsg1
+    b: Bits32
+
+  class Top(Component):
+    def construct(s):
+      s.out = OutPort(SomeMsg2)
+      connect(s.out, SomeMsg2(SomeMsg1(1, 2), 3))
+
+  dut = Top()
+  dut.apply(pg_cls())
+  dut.sim_reset()
+  dut.sim_tick()
+  assert dut.out == SomeMsg2(SomeMsg1(1, 2), 3)
+
+
+@pytest.mark.parametrize("pg_cls", PASS_GROUPS)
+def test_inport_identity_check(pg_cls):
+  class A(Component):
+    def construct(s):
+      s.in_ = InPort(8)
+      s.out = OutPort(8)
+      s.out //= s.in_
+
+  dut = A()
+  dut.apply(pg_cls())
+  dut.sim_reset()
+  dut.in_ = 5  # Wrong: used = instead of @=
+  with pytest.raises(AssertionError, match="Please use @="):
+    dut.sim_tick()
+
+
+def test_update_once_cyclic_error():
+  class A(Component):
+    @method_port
+    def recv(s, v):
+      s.v = v
+
+    def construct(s):
+      s.send = CallerPort()
+      s.v = None
+
+      @update_once
+      def up():
+        if s.v is not None:
+          s.send(s.v)
+
+      s.add_constraints(M(s.recv) < U(up))
+
+  class Top(Component):
+    def construct(s):
+      s.a = A()
+      s.b = A()
+      s.a.send //= s.b.recv
+      s.b.send //= s.a.recv
+
+  t = Top()
+  t.elaborate()
+  t.apply(CppGenDAGPass())
+  with pytest.raises(UpblkCyclicError):
+    t.apply(CppSchedulePass())
+
+
+@pytest.mark.parametrize("pg_cls", PASS_GROUPS)
+def test_checksum_rtl_wide_128bit(pg_cls):
+  test_vectors = [
+      [0, 0, 0, 0, 0, 0, 0, 0],
+      [1, 2, 3, 4, 5, 6, 7, 8],
+      [0xffff, 0xffff, 0x1234, 0x5678, 0x9abc, 0xdef0, 0x4242, 0x1337],
+      [100, 200, 300, 400, 500, 600, 700, 800],
+  ]
+  dut = ChecksumRTL()
+  dut.apply(pg_cls())
+  dut.sim_reset()
+  dut.send.rdy @= 1
+
+  for raw_words in test_vectors:
+    words = [Bits16(w) for w in raw_words]
+    expected = checksum(words)
+    while not dut.recv.rdy:
+      dut.recv.en @= 0
+      dut.sim_tick()
+    dut.recv.en @= 1
+    dut.recv.msg @= words_to_b128(words)
+    dut.sim_tick()
+    while not dut.send.en:
+      dut.recv.en @= 0
+      dut.sim_tick()
+    assert dut.send.msg == expected
+    dut.recv.en @= 0
+    dut.sim_tick()
+
+  if pg_cls is CppCompiledPassGroup:
+    assert dut._sim.cpp_stats["python_blocks"] == 0
+
+
+@pytest.mark.parametrize("pg_cls", PASS_GROUPS)
+@pytest.mark.parametrize("ubmark", [ubmark_vvadd_unopt, ubmark_vvadd_opt, ubmark_cksum_roll])
+def test_proc_rtl_ubmarks(pg_cls, ubmark):
+  mem_image = ubmark.gen_mem_image()
+  model = TestHarness(ProcRTL, NullXcelRTL, 0, 0, 0, 1)
+  model.apply(pg_cls(linetrace=False))
+  model.load(mem_image)
+  model.sim_reset()
+  while not model.done() and model.sim_cycle_count() < 20000:
+    model.sim_tick()
+  assert model.sim_cycle_count() < 20000
+  assert ubmark.verify(model.mem.mem.mem)
+
+
+@pytest.mark.parametrize("pg_cls", PASS_GROUPS)
+def test_proc_rtl_with_random_delays(pg_cls):
+  mem_image = ubmark_vvadd_unopt.gen_mem_image()
+  model = TestHarness(ProcRTL, NullXcelRTL, 3, 4, 0.5, 4)
+  model.apply(pg_cls(linetrace=False))
+  model.load(mem_image)
+  model.sim_reset()
+  while not model.done() and model.sim_cycle_count() < 20000:
+    model.sim_tick()
+  assert model.sim_cycle_count() < 20000
+  assert ubmark_vvadd_unopt.verify(model.mem.mem.mem)
+
+
+@pytest.mark.parametrize("pg_cls", PASS_GROUPS)
+def test_proc_cl_pure_python_blocks(pg_cls):
+  mem_image = ubmark_vvadd_unopt.gen_mem_image()
+  model = TestHarness(ProcCL, NullXcelRTL, 0, 0, 0, 1)
+  model.apply(pg_cls(linetrace=False))
+  model.load(mem_image)
+  model.sim_reset()
+  while not model.done() and model.sim_cycle_count() < 20000:
+    model.sim_tick()
+  assert model.sim_cycle_count() < 20000
+  assert ubmark_vvadd_unopt.verify(model.mem.mem.mem)
+
+
+@pytest.mark.parametrize("pg_cls", PASS_GROUPS)
+def test_sim_tick_n_batch_execution(pg_cls):
+  class Counter(Component):
+    def construct(s):
+      s.out = OutPort(Bits32)
+
+      @update_ff
+      def up():
+        if s.reset:
+          s.out <<= 0
+        else:
+          s.out <<= s.out + 1
+
+  dut = Counter()
+  dut.apply(pg_cls())
+  dut.sim_reset()
+  dut.sim_tick_n(5000)
+  assert dut.out == 5000
+  assert dut.sim_cycle_count() == 5003  # 3 reset cycles + 5000 ticks
