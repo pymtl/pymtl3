@@ -14,6 +14,7 @@
 //   Date : Dec 10, 2026; Dec 11, 2026
 
 mod bits;
+mod scheduler;
 
 use pyo3::prelude::*;
 
@@ -44,5 +45,6 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
   m.add_function(wrap_pyfunction!(bits::reduce_xor,           m)?)?;
   m.add_function(wrap_pyfunction!(bits::read_bytearray_bits,  m)?)?;
   m.add_function(wrap_pyfunction!(bits::write_bytearray_bits, m)?)?;
+  m.add_function(wrap_pyfunction!(scheduler::schedule_sccs,   m)?)?;
   Ok(())
 }
