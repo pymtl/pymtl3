@@ -980,6 +980,28 @@ impl Bits {
     }
   }
 
+  // Returns raw `(val_ptr, next_ptr, nbits, nwords)` pointers into this
+  // `Bits` storage for zero-copy JIT execution. Both pointers stay valid
+  // and stable as long as the owning `Py<Bits>` stays alive (a `Bits`
+  // instance never changes `nbits` or switches between `Narrow`/`Wide`).
+  #[cfg(feature = "jit")]
+  #[inline(always)]
+  pub(crate) fn raw_storage_ptrs(
+    &mut self,
+  ) -> (*mut u64, *mut u64, u32, u32) {
+    match &mut self.inner {
+      BitsInner::Narrow { nbits, val, next } => {
+        (val as *mut u64, next as *mut u64, u32::from(*nbits), 1u32)
+      }
+      BitsInner::Wide { nbits, data } => (
+        data.val.as_mut_ptr(),
+        data.next.as_mut_ptr(),
+        u32::from(*nbits),
+        data.val.len() as u32,
+      ),
+    }
+  }
+
   // Number of 64-bit words needed to snapshot this `Bits` value.
   #[inline(always)]
   pub(crate) fn num_words(&self) -> usize {

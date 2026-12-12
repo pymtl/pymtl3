@@ -1,11 +1,15 @@
 //========================================================================
 // sim_engine.rs
 //========================================================================
-// Zero-JIT native Rust simulation engine (`RustSimEngine`) for PyMTL3.
+// Hybrid zero-JIT and Cranelift-JIT native Rust simulation engine
+// (`RustSimEngine`) for PyMTL3.
 //
-// Accelerates PyMTL3's simulation plumbing without restricting the DSL or
-// requiring an external compiler at runtime:
-// - `Step::FlipAll`: tight Rust loop flipping all `Bits` (and `BitStruct`
+// Powers both `RustSimPassGroup` (Tier 1.5, zero compile latency) and
+// `RustCompiledPassGroup` (Tier 2, in-process Cranelift JIT) without
+// restricting the PyMTL3 DSL:
+// - `Step::NativeFns`: fused Cranelift-compiled native kernels operating
+//   zero-copy directly on live `Bits` storage (`SignalPtrs`).
+// - `Step::FlipAll`: tight Rust loop flipping `Bits` (and `BitStruct`
 //   leaf `Bits`) flip-flops in place, with `._flip()` fallback for custom
 //   Python signal objects.
 // - `Step::NetCopy`: direct Rust `Bits`-to-`Bits` (and slice/constant)
@@ -16,14 +20,21 @@
 // - `Step::InportCheck`: native pointer-identity check replacing
 //   `PrepareSimPass`'s generated `check_top_level_inports` Python code.
 // - `Step::PyCallable`: invokes arbitrary Python `@update`, `@update_ff`,
-//   `@update_once`, greenlet, VCD, and `line_trace` callables directly.
+//   `@update_once`, greenlet, VCD, and `line_trace` callables via
+//   `abi3`-safe `PyObject_CallObject(cb, NULL)`.
 //
-// Re-entrancy note for non-Rust readers:
-//   All `run_*` methods take `&self` (immutable borrow) and store
-//   `simulated_cycles` in an `AtomicU64` (relaxed ordering, single-cycle
-//   overhead), so Python callbacks invoked mid-tick (e.g.
-//   `print_line_trace` reading `sim_cycle_count()`) can safely call back
-//   into `RustSimEngine` without a borrow conflict.
+// Notes for non-Rust readers:
+// - Re-entrancy: All `run_*` methods take `&self` (shared borrow) and
+//   store `simulated_cycles` in an `AtomicU64` (relaxed ordering, single
+//   cycle overhead) so mid-tick Python callbacks (e.g. `print_line_trace`
+//   calling `sim_cycle_count()`) never trigger PyO3 borrow conflicts.
+// - Zero-copy JIT safety: `_signal_objs` owns strong `Py<Bits>` refs for
+//   the engine's lifetime, and wide `Bits` copy in place on `@=`/`<<=`,
+//   so raw pointers in `signal_ptrs` stay valid across mixed Python+JIT
+//   execution.
+// - Pure-RTL fast paths: `FastTickPlan` eliminates per-step enum dispatch
+//   on `sim_tick()`, and `FastBatchPlan` runs `init_up` once followed by
+//   `n` native `[ff_only, up]` iterations on `sim_tick_n(n)`.
 //
 // Author : Yanghui Ou
 //   Date : Dec 11, 2026
@@ -36,6 +47,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyList, PyString, PyTuple};
 
 use crate::bits::{Bits, MAX_LIMBS};
+#[cfg(feature = "jit")]
+use crate::jit::{
+  compile_segments, JitStorage, NativeKernelFn, SignalMeta, SignalPtrs,
+};
 
 //------------------------------------------------------------------------
 // Step Definitions
@@ -110,6 +125,28 @@ enum SimStep {
   },
   InportCheck(Vec<InportCheckItem>),
   AdvanceCycle,
+  #[cfg(feature = "jit")]
+  NativeFns {
+    fns: Vec<NativeKernelFn>,
+    err_msg: String,
+  },
+}
+
+// Pure-RTL fast-path plans cached inside `RustSimEngine` when a model
+// compiles cleanly to native Cranelift kernels.
+#[cfg(feature = "jit")]
+struct FastTickPlan {
+  fns: Vec<NativeKernelFn>,
+  inport_idx: Option<usize>,
+  err_msg: String,
+}
+
+#[cfg(feature = "jit")]
+struct FastBatchPlan {
+  init_up: Vec<NativeKernelFn>,
+  ff_up: Vec<NativeKernelFn>,
+  inport_idx: Option<usize>,
+  err_msg: String,
 }
 
 //------------------------------------------------------------------------
@@ -126,7 +163,32 @@ pub struct RustSimEngine {
   eval_comb_steps: Vec<usize>,
   update_steps: Vec<usize>,
   ff_steps: Vec<usize>,
+
+  // Owned live `Bits` signals + raw zero-copy pointers for JIT kernels.
+  #[cfg(feature = "jit")]
+  _signal_objs: Vec<Py<Bits>>,
+  #[cfg(feature = "jit")]
+  signal_ptrs: Vec<SignalPtrs>,
+  #[cfg(feature = "jit")]
+  signal_meta: Vec<SignalMeta>,
+  #[cfg(feature = "jit")]
+  jit_storage: JitStorage,
+
+  // Pure-RTL fast paths (single-tick and batched `sim_tick_n`).
+  #[cfg(feature = "jit")]
+  fast_tick_native: Option<FastTickPlan>,
+  #[cfg(feature = "jit")]
+  fast_batch_native: Option<FastBatchPlan>,
 }
+
+// SAFETY: `SignalPtrs` pointers belong exclusively to `_signal_objs`
+// owned by this `RustSimEngine` and are only dereferenced under the GIL.
+#[cfg(feature = "jit")]
+unsafe impl Send for RustSimEngine {}
+
+// SAFETY: Same as `Send` above — all JIT accesses hold the Python GIL.
+#[cfg(feature = "jit")]
+unsafe impl Sync for RustSimEngine {}
 
 impl RustSimEngine {
   // Executes a slice of step indices sequentially.
@@ -263,6 +325,27 @@ impl RustSimEngine {
         let prev = self.simulated_cycles.load(Ordering::Relaxed);
         self.simulated_cycles.store(prev + 1, Ordering::Relaxed);
       }
+
+      #[cfg(feature = "jit")]
+      SimStep::NativeFns { fns, err_msg } => {
+        let ptrs = self.signal_ptrs.as_ptr();
+        let meta = self.signal_meta.as_ptr();
+        for &f in fns {
+          // SAFETY: `f` is a finalized Cranelift kernel owned by
+          // `self.jit_storage`, and `ptrs`/`meta` point to live `Bits`
+          // kept alive by `self._signal_objs` under the GIL.
+          let rc = unsafe { f(ptrs, meta) };
+          if rc != 0 {
+            let msg = if err_msg.is_empty() {
+              "Combinational loop detected at runtime after 100 iters!"
+            } else {
+              err_msg.as_str()
+            };
+            let exc = self.cyclic_error_cls.bind(py).call1((msg,))?;
+            return Err(PyErr::from_value(exc));
+          }
+        }
+      }
     }
     Ok(())
   }
@@ -376,7 +459,72 @@ impl RustSimEngine {
       eval_comb_steps: Vec::new(),
       update_steps: Vec::new(),
       ff_steps: Vec::new(),
+      #[cfg(feature = "jit")]
+      _signal_objs: Vec::new(),
+      #[cfg(feature = "jit")]
+      signal_ptrs: Vec::new(),
+      #[cfg(feature = "jit")]
+      signal_meta: Vec::new(),
+      #[cfg(feature = "jit")]
+      jit_storage: JitStorage::new(),
+      #[cfg(feature = "jit")]
+      fast_tick_native: None,
+      #[cfg(feature = "jit")]
+      fast_batch_native: None,
     }
+  }
+
+  // Registers the flat table of live `Bits` signals for zero-copy JIT
+  // execution (`signal_ptrs[slot]` points directly into each `Bits`).
+  #[cfg(feature = "jit")]
+  fn set_signal_table(
+    &mut self,
+    signals: &Bound<'_, PyList>,
+  ) -> PyResult<()> {
+    self._signal_objs.clear();
+    self.signal_ptrs.clear();
+    self.signal_meta.clear();
+    self._signal_objs.reserve(signals.len());
+    self.signal_ptrs.reserve(signals.len());
+    self.signal_meta.reserve(signals.len());
+
+    for item in signals.iter() {
+      let b = item.cast::<Bits>()?;
+      let (val, next, nbits, nwords) = b.borrow_mut().raw_storage_ptrs();
+      self._signal_objs.push(b.clone().unbind());
+      self.signal_ptrs.push(SignalPtrs { val, next });
+      self.signal_meta.push(SignalMeta { nbits, nwords });
+    }
+    Ok(())
+  }
+
+  // Compiles multiple IR statement segments into one shared Cranelift
+  // `JITModule` and registers one `SimStep::NativeFns` step per segment.
+  #[cfg(feature = "jit")]
+  fn compile_native_steps(
+    &mut self,
+    segments: &Bound<'_, PyList>,
+    tables: &Bound<'_, PyList>,
+    err_msgs: Vec<String>,
+  ) -> PyResult<Vec<usize>> {
+    if segments.len() != err_msgs.len() {
+      return Err(PyValueError::new_err(
+        "segments and err_msgs length mismatch",
+      ));
+    }
+    let compiled = compile_segments(
+      &mut self.jit_storage,
+      segments,
+      tables,
+      &self.signal_meta,
+    )?;
+    let mut step_ids = Vec::with_capacity(compiled.len());
+    for (fns, err_msg) in compiled.into_iter().zip(err_msgs) {
+      let idx = self.all_steps.len();
+      self.all_steps.push(SimStep::NativeFns { fns, err_msg });
+      step_ids.push(idx);
+    }
+    Ok(step_ids)
   }
 
   //----------------------------------------------------------------------
@@ -581,6 +729,82 @@ impl RustSimEngine {
     self.eval_comb_steps = eval_comb_steps;
     self.update_steps = update_steps;
     self.ff_steps = ff_steps;
+
+    #[cfg(feature = "jit")]
+    {
+      self.fast_tick_native = None;
+      self.fast_batch_native = None;
+      let mut all_native_fns = Vec::new();
+      let mut err_msg = String::new();
+      let mut adv_count = 0usize;
+      let mut inport_idx: Option<usize> = None;
+      let mut pure_native = true;
+      for &idx in &self.tick_steps {
+        match &self.all_steps[idx] {
+          SimStep::NativeFns { fns, err_msg: em } => {
+            all_native_fns.extend_from_slice(fns);
+            if err_msg.is_empty() && !em.is_empty() {
+              err_msg = em.clone();
+            }
+          }
+          SimStep::AdvanceCycle => adv_count += 1,
+          SimStep::InportCheck(_) if inport_idx.is_none() => {
+            inport_idx = Some(idx);
+          }
+          _ => {
+            pure_native = false;
+            break;
+          }
+        }
+      }
+      if pure_native && adv_count == 1 && !all_native_fns.is_empty() {
+        self.fast_tick_native = Some(FastTickPlan {
+          fns: all_native_fns,
+          inport_idx,
+          err_msg: err_msg.clone(),
+        });
+
+        // When `update_steps` and `ff_steps` are also pure native,
+        // `sim_tick_n(n)` runs `init_up` once and then loops `n` times
+        // over `[ff_only, up]` without redundant back-to-back updates.
+        let mut up_fns = Vec::new();
+        let mut up_ok = !self.update_steps.is_empty();
+        for &idx in &self.update_steps {
+          match &self.all_steps[idx] {
+            SimStep::NativeFns { fns, .. } => {
+              up_fns.extend_from_slice(fns)
+            }
+            _ => {
+              up_ok = false;
+              break;
+            }
+          }
+        }
+        let mut ff_up_fns = Vec::new();
+        let mut ff_ok = !self.ff_steps.is_empty();
+        for &idx in &self.ff_steps {
+          match &self.all_steps[idx] {
+            SimStep::NativeFns { fns, .. } => {
+              ff_up_fns.extend_from_slice(fns)
+            }
+            SimStep::AdvanceCycle => {}
+            _ => {
+              ff_ok = false;
+              break;
+            }
+          }
+        }
+        if up_ok && ff_ok && !up_fns.is_empty() && !ff_up_fns.is_empty() {
+          ff_up_fns.extend_from_slice(&up_fns);
+          self.fast_batch_native = Some(FastBatchPlan {
+            init_up: up_fns,
+            ff_up: ff_up_fns,
+            inport_idx,
+            err_msg,
+          });
+        }
+      }
+    }
     Ok(())
   }
 
@@ -589,10 +813,109 @@ impl RustSimEngine {
   //----------------------------------------------------------------------
 
   fn run_tick(&self, py: Python<'_>) -> PyResult<()> {
+    #[cfg(feature = "jit")]
+    if let Some(plan) = &self.fast_tick_native {
+      let ptrs = self.signal_ptrs.as_ptr();
+      let meta = self.signal_meta.as_ptr();
+      for &f in &plan.fns {
+        // SAFETY: `f` is owned by `self.jit_storage`; `ptrs`/`meta` point
+        // to live `Bits` owned by `self._signal_objs` under the GIL.
+        let rc = unsafe { f(ptrs, meta) };
+        if rc != 0 {
+          let msg = if plan.err_msg.is_empty() {
+            "Combinational loop detected at runtime after 100 iters!"
+          } else {
+            plan.err_msg.as_str()
+          };
+          let exc = self.cyclic_error_cls.bind(py).call1((msg,))?;
+          return Err(PyErr::from_value(exc));
+        }
+      }
+      if let Some(ip_idx) = plan.inport_idx {
+        self.exec_step(py, &self.all_steps[ip_idx])?;
+      }
+      let prev = self.simulated_cycles.load(Ordering::Relaxed);
+      self.simulated_cycles.store(prev + 1, Ordering::Relaxed);
+      return Ok(());
+    }
     self.exec_step_list(py, &self.tick_steps)
   }
 
   fn run_tick_n(&self, py: Python<'_>, n: usize) -> PyResult<()> {
+    if n == 0 {
+      return Ok(());
+    }
+    #[cfg(feature = "jit")]
+    if let Some(plan) = &self.fast_batch_native {
+      if let Some(ip_idx) = plan.inport_idx {
+        self.exec_step(py, &self.all_steps[ip_idx])?;
+      }
+      let ptrs = self.signal_ptrs.as_ptr();
+      let meta = self.signal_meta.as_ptr();
+      let make_err = |py: Python<'_>| -> PyResult<()> {
+        let msg = if plan.err_msg.is_empty() {
+          "Combinational loop detected at runtime after 100 iters!"
+        } else {
+          plan.err_msg.as_str()
+        };
+        let exc = self.cyclic_error_cls.bind(py).call1((msg,))?;
+        Err(PyErr::from_value(exc))
+      };
+      for &f in &plan.init_up {
+        // SAFETY: `f` is owned by `self.jit_storage`; `ptrs`/`meta` point
+        // to live `Bits` owned by `self._signal_objs` under the GIL.
+        if unsafe { f(ptrs, meta) } != 0 {
+          return make_err(py);
+        }
+      }
+      for i in 0..n {
+        for &f in &plan.ff_up {
+          // SAFETY: `f` is owned by `self.jit_storage`; `ptrs`/`meta`
+          // point to live `Bits` owned by `self._signal_objs`.
+          if unsafe { f(ptrs, meta) } != 0 {
+            let prev = self.simulated_cycles.load(Ordering::Relaxed);
+            self
+              .simulated_cycles
+              .store(prev + i as u64, Ordering::Relaxed);
+            return make_err(py);
+          }
+        }
+      }
+      let prev = self.simulated_cycles.load(Ordering::Relaxed);
+      self.simulated_cycles.store(prev + n as u64, Ordering::Relaxed);
+      return Ok(());
+    }
+    #[cfg(feature = "jit")]
+    if let Some(plan) = &self.fast_tick_native {
+      if let Some(ip_idx) = plan.inport_idx {
+        self.exec_step(py, &self.all_steps[ip_idx])?;
+      }
+      let ptrs = self.signal_ptrs.as_ptr();
+      let meta = self.signal_meta.as_ptr();
+      for i in 0..n {
+        for &f in &plan.fns {
+          // SAFETY: `f` is owned by `self.jit_storage`; `ptrs`/`meta`
+          // point to live `Bits` owned by `self._signal_objs`.
+          let rc = unsafe { f(ptrs, meta) };
+          if rc != 0 {
+            let prev = self.simulated_cycles.load(Ordering::Relaxed);
+            self
+              .simulated_cycles
+              .store(prev + i as u64, Ordering::Relaxed);
+            let msg = if plan.err_msg.is_empty() {
+              "Combinational loop detected at runtime after 100 iters!"
+            } else {
+              plan.err_msg.as_str()
+            };
+            let exc = self.cyclic_error_cls.bind(py).call1((msg,))?;
+            return Err(PyErr::from_value(exc));
+          }
+        }
+      }
+      let prev = self.simulated_cycles.load(Ordering::Relaxed);
+      self.simulated_cycles.store(prev + n as u64, Ordering::Relaxed);
+      return Ok(());
+    }
     for _ in 0..n {
       self.exec_step_list(py, &self.tick_steps)?;
     }

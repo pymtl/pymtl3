@@ -11,11 +11,23 @@ path = "rust/lib.rs"
 crate-type = ["cdylib"]
 
 [features]
-default = ["abi3"]
+default = ["abi3", "jit"]
 abi3 = ["pyo3/abi3-py39"]
+jit = [
+  "dep:cranelift",
+  "dep:cranelift-frontend",
+  "dep:cranelift-jit",
+  "dep:cranelift-module",
+  "dep:cranelift-native",
+]
 
 [dependencies]
 pyo3 = { version = "0.30", features = ["extension-module"] }
+cranelift = { version = "0.138", optional = true }
+cranelift-frontend = { version = "0.138", optional = true }
+cranelift-jit = { version = "0.138", optional = true }
+cranelift-module = { version = "0.138", optional = true }
+cranelift-native = { version = "0.138", optional = true }
 
 [profile.release]
 opt-level = 3
