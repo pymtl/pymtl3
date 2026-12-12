@@ -8,12 +8,12 @@
 import os
 
 try:
-  if os.getenv("PYMTL_BITS") == "1":
+  if os.getenv("PYMTL_BITS") == "1" or os.getenv("PYMTL_CPP_BITS") == "1":
     raise ImportError
   from mamba import read_bytearray_bits
 except ImportError:
   try:
-    if os.getenv("PYMTL_BITS") == "1":
+    if os.getenv("PYMTL_BITS") == "1" or os.getenv("PYMTL_CPP_BITS") == "1":
       raise ImportError
     from pymtl3._rust import read_bytearray_bits
   except ImportError:
@@ -31,12 +31,12 @@ except ImportError:
       return Bits( nbytes << 3, ret )
 
 try:
-  if os.getenv("PYMTL_BITS") == "1":
+  if os.getenv("PYMTL_BITS") == "1" or os.getenv("PYMTL_CPP_BITS") == "1":
     raise ImportError
   from mamba import write_bytearray_bits
 except ImportError:
   try:
-    if os.getenv("PYMTL_BITS") == "1":
+    if os.getenv("PYMTL_BITS") == "1" or os.getenv("PYMTL_CPP_BITS") == "1":
       raise ImportError
     from pymtl3._rust import write_bytearray_bits
   except ImportError:

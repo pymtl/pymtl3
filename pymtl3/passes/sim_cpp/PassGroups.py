@@ -12,15 +12,40 @@ Drop-in C++ simulation PassGroups for PyMTL3:
     compilation and contiguous segment fusion (automatic Python fallback for
     CL/FL/greenlet/method-port blocks sharing CppBitsObject memory).
 """
+import os
+
 from pymtl3.passes.BasePass import BasePass
+from pymtl3.passes.PassGroups import DefaultPassGroup
 from pymtl3.passes.tracing.CLLineTracePass import CLLineTracePass
 from pymtl3.passes.tracing.LineTraceParamPass import LineTraceParamPass
 from pymtl3.passes.tracing.PrintTextWavePass import PrintTextWavePass
 from pymtl3.passes.tracing.VcdGenerationPass import VcdGenerationPass
 from pymtl3.passes.sim.WrapGreenletPass import WrapGreenletPass
 
-from .CppPrepareSimPass import CppPrepareSimPass
-from .CppSchedulePass import CppGenDAGPass, CppSchedulePass
+try:
+  if os.getenv("PYMTL_BITS") == "1":
+    raise ImportError
+  from pymtl3.datatypes._cpp_ext import load_cpp_ext
+  load_cpp_ext()
+  from .CppPrepareSimPass import CppPrepareSimPass
+  from .CppSchedulePass import CppGenDAGPass, CppSchedulePass
+  _HAS_CPP_SIM = True
+except ImportError:
+  _HAS_CPP_SIM = False
+
+
+def _fallback_default(s, top):
+  DefaultPassGroup(
+      vcdwave=s.vcdwave,
+      textwave=s.textwave,
+      linetrace=s.linetrace,
+      reset_active_high=s.reset_active_high,
+  )(top)
+  def sim_tick_n(n):
+    tick = top.sim_tick
+    for _ in range(n):
+      tick()
+  top.sim_tick_n = sim_tick_n
 
 
 class CppSimPassGroup(BasePass):
@@ -32,6 +57,10 @@ class CppSimPassGroup(BasePass):
     self.reset_active_high = reset_active_high
 
   def __call__(self, top):
+    if not _HAS_CPP_SIM:
+      _fallback_default(self, top)
+      return
+
     if self.vcdwave:
       top.set_metadata(VcdGenerationPass.vcd_file_name, self.vcdwave)
     if self.textwave:
@@ -62,6 +91,10 @@ class CppCompiledPassGroup(BasePass):
     self.cache_dir = cache_dir
 
   def __call__(self, top):
+    if not _HAS_CPP_SIM:
+      _fallback_default(self, top)
+      return
+
     if self.vcdwave:
       top.set_metadata(VcdGenerationPass.vcd_file_name, self.vcdwave)
     if self.textwave:
