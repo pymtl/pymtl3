@@ -28,6 +28,7 @@ from pymtl3.passes.tracing.CLLineTracePass import CLLineTracePass
 from pymtl3.passes.tracing.PrintTextWavePass import PrintTextWavePass
 from pymtl3.passes.tracing.VcdGenerationPass import VcdGenerationPass
 
+from .RustCodegen import RustJitBuilder
 from .RustSchedulePass import _NetBlkPlaceholder
 
 RsBits      = _rust.Bits
@@ -285,11 +286,13 @@ def _make_py_net_fallback( writer, readers, sig_map ):
 
 class RustPrepareSimPass( PrepareSimPass ):
 
-  def __init__( s, print_line_trace=True, reset_active_high=True ):
+  def __init__( s, print_line_trace=True, reset_active_high=True,
+                   compile_rtl=False ):
     super().__init__(
       print_line_trace  = print_line_trace,
       reset_active_high = reset_active_high,
     )
+    s.compile_rtl = compile_rtl and _rust.has_jit()
 
   def __call__( s, top ):
     if hasattr( top, "sim_reset" ):
@@ -313,7 +316,10 @@ class RustPrepareSimPass( PrepareSimPass ):
     s.create_lock_unlock_simulation( top )
     top.lock_in_simulation()
 
-    s._build_engine_schedules( top, engine )
+    if s.compile_rtl:
+      s._build_compiled_schedules( top, engine )
+    else:
+      s._build_engine_schedules( top, engine )
     s._bind_sim_methods( top, engine )
 
   def _create_rust_cycle_and_trace( s, top, engine ):
@@ -449,7 +455,15 @@ class RustPrepareSimPass( PrepareSimPass ):
 
     ff_steps.append( engine.make_advance_cycle_step() )
 
-    if top.has_metadata( CLLineTracePass.clear_cl_trace_func ):
+    method_ports = top.get_all_object_filter(
+      lambda x: isinstance( x, MethodPort )
+    )
+    is_pure_rtl  = (
+      len( method_ports ) == 0 and len( top.get_all_update_once() ) == 0
+    )
+
+    if ( method_ports
+         and top.has_metadata( CLLineTracePass.clear_cl_trace_func ) ):
       ff_steps.append( engine.make_py_step(
         top.get_metadata( CLLineTracePass.clear_cl_trace_func )
       ) )
@@ -479,13 +493,6 @@ class RustPrepareSimPass( PrepareSimPass ):
     # 4. Assemble tick and eval_combinational schedules
     #---------------------------------------------------------------------
 
-    method_ports = top.get_all_object_filter(
-      lambda x: isinstance( x, MethodPort )
-    )
-    is_pure_rtl  = (
-      len( method_ports ) == 0 and len( top.get_all_update_once() ) == 0
-    )
-
     tick_steps = []
     if is_pure_rtl:
       tick_steps.extend( update_steps )
@@ -504,6 +511,288 @@ class RustPrepareSimPass( PrepareSimPass ):
     engine.set_schedules( tick_steps, eval_comb_steps, update_steps, ff_steps )
     top._sim.is_pure_rtl  = is_pure_rtl
     top._sim.method_ports = method_ports
+
+  #-----------------------------------------------------------------------
+  # Tier 2: Cranelift JIT Compiled + Fused Schedules
+  #-----------------------------------------------------------------------
+
+  def _lower_net_to_ir( s, writer, readers, sig_map, builder ):
+    entries = _lower_net_to_entries( writer, readers, sig_map )
+    if entries is None:
+      return None
+    stmts = []
+    for src_obj, src_lo, dst_obj, dst_lo, width, cval in entries:
+      dslot = builder.intern_signal( dst_obj )
+      if src_obj is None:
+        if width <= 64:
+          v = int( cval ) & ( ( 1 << width ) - 1 )
+          if dst_lo == 0 and width == dst_obj.nbits and dst_obj.nbits <= 64:
+            stmts.append( ( "ss", dslot, False, width, ( "c", v ) ) )
+          else:
+            stmts.append( ( "slc", dslot, dst_lo, width, ( "c", v ) ) )
+        else:
+          val   = int( cval ) & ( ( 1 << width ) - 1 )
+          nw    = ( width + 63 ) // 64
+          words = [
+            ( val >> ( 64 * i ) ) & 0xffffffffffffffff
+            for i in range( nw )
+          ]
+          stmts.append( ( "ncw", dslot, dst_lo, width, words ) )
+      else:
+        sslot = builder.intern_signal( src_obj )
+        stmts.append( ( "ncs", dslot, dst_lo, sslot, src_lo, width ) )
+    return stmts
+
+  def _build_compiled_schedules( s, top, engine ):
+    sig_map   = top._sim.signal_object_mapping
+    net_specs = top._dag.rust_net_specs
+    builder   = RustJitBuilder( top, sig_map )
+
+    # Lower a list of blocks/nets to abstract tokens:
+    #   ("ir", stmt_list, err_msg) | ("step", step_id) | ("hybrid_scc", ...)
+    def _lower_blks_to_tokens( blks ):
+      tokens = []
+      for blk in blks:
+        if isinstance( blk, _NetBlkPlaceholder ):
+          writer, readers = net_specs[blk]
+          if not readers:
+            continue
+          ir = s._lower_net_to_ir( writer, readers, sig_map, builder )
+          if ir is not None:
+            if ir:
+              tokens.append( ( "ir", ir, "" ) )
+          else:
+            py_fn = _make_py_net_fallback( writer, readers, sig_map )
+            tokens.append( ( "step", engine.make_py_step( py_fn ) ) )
+        else:
+          ir = builder.try_compile_block( blk, is_ff=False )
+          if ir is not None:
+            tokens.append( ( "ir", ir, "" ) )
+          else:
+            tokens.append( ( "step", engine.make_py_step( blk ) ) )
+      return tokens
+
+    # 1. Update schedule tokens
+    update_tokens = []
+    for item in top._sched.rust_schedule_items:
+      if item[0] == "blk":
+        update_tokens.extend( _lower_blks_to_tokens( [ item[1] ] ) )
+      else:
+        _, scc_blks, watch_vars, err_msg = item
+        sub_tokens = _lower_blks_to_tokens( scc_blks )
+
+        watch_bits = []
+        watch_py   = []
+        seen_ids   = set()
+        for var in watch_vars:
+          host, attr, lidx, live = _resolve_watch_target( var, sig_map )
+          if not _collect_watch_bits( live, watch_bits, seen_ids ):
+            has_clone = (
+              issubclass( var._dsl.Type, Bits )
+              or is_bitstruct_class( var._dsl.Type )
+            )
+            watch_py.append( ( host, attr, lidx, has_clone ) )
+
+        if not watch_py and all( t[0] == "ir" for t in sub_tokens ):
+          body_ir = []
+          for t in sub_tokens:
+            body_ir.extend( t[1] )
+          w_slots = [ builder.intern_signal( b ) for b in watch_bits ]
+          scc_ir  = [ ( "scc", w_slots, body_ir ) ]
+          update_tokens.append( ( "ir", scc_ir, err_msg ) )
+        else:
+          update_tokens.append(
+            ( "hybrid_scc", sub_tokens, watch_bits, watch_py, err_msg )
+          )
+
+    # 2. FF + FlipAll + Tracing tokens
+    pre_ff_tokens = []
+    if top.has_metadata( VcdGenerationPass.vcd_func ):
+      pre_ff_tokens.append( (
+        "step", engine.make_py_step( top.get_metadata( VcdGenerationPass.vcd_func ) )
+      ) )
+    if top.has_metadata( PrintTextWavePass.textwave_func ):
+      tw_fn = top.get_metadata( PrintTextWavePass.textwave_func )
+      pre_ff_tokens.append( ( "step", engine.make_py_step( tw_fn ) ) )
+    if top.has_metadata( VerilogTBGenPass.vtbgen_hooks ):
+      for hook in top.get_metadata( VerilogTBGenPass.vtbgen_hooks ):
+        pre_ff_tokens.append( ( "step", engine.make_py_step( hook ) ) )
+
+    ff_core_tokens = []
+    for ff_blk in top._sched.schedule_ff:
+      ir = builder.try_compile_block( ff_blk, is_ff=True )
+      if ir is not None:
+        ff_core_tokens.append( ( "ir", ir, "" ) )
+      else:
+        ff_core_tokens.append( ( "step", engine.make_py_step( ff_blk ) ) )
+
+    flip_bits = []
+    flip_py   = []
+    seen_flip = set()
+    for sig in top._sched.rust_flip_signals:
+      live, _, _ = _resolve_live_signal( sig, sig_map )
+      _collect_flip_leaves( live, flip_bits, flip_py, seen_flip )
+
+    if flip_bits and not flip_py:
+      flip_slots = [ builder.intern_signal( b ) for b in flip_bits ]
+      ff_core_tokens.append( ( "ir", [ ( "flip", flip_slots ) ], "" ) )
+    elif flip_bits or flip_py:
+      ff_core_tokens.append(
+        ( "step", engine.make_flip_step( flip_bits, flip_py ) )
+      )
+
+    method_ports = top.get_all_object_filter(
+      lambda x: isinstance( x, MethodPort )
+    )
+    is_pure_rtl  = (
+      len( method_ports ) == 0 and len( top.get_all_update_once() ) == 0
+    )
+
+    adv_step       = engine.make_advance_cycle_step()
+    post_ff_tokens = []
+    if ( method_ports
+         and top.has_metadata( CLLineTracePass.clear_cl_trace_func ) ):
+      cl_fn = top.get_metadata( CLLineTracePass.clear_cl_trace_func )
+      post_ff_tokens.append( ( "step", engine.make_py_step( cl_fn ) ) )
+
+    ff_tokens = (
+      pre_ff_tokens
+      + ff_core_tokens
+      + [ ( "step", adv_step ) ]
+      + post_ff_tokens
+    )
+
+    # 3. Top-level InPort identity check
+    inport_entries = []
+    for x in top._dsl.all_signals:
+      if ( x.is_input_value_port()
+           and x.is_top_level_signal()
+           and x.get_host_component() is top ):
+        container, key, is_list, expected = sig_map[x]
+        msg = f"Please use @= to assign top level InPort top.{repr( x )[2:]}"
+        if is_list:
+          inport_entries.append( ( container, None, key, expected, msg ) )
+        else:
+          inport_entries.append( ( container, key, 0, expected, msg ) )
+
+    inport_step = (
+      engine.make_inport_check_step( inport_entries )
+      if inport_entries else None
+    )
+
+    # 4. Assemble token streams & fuse maximal contiguous native runs
+    has_trace = (
+      ( s.print_line_trace and hasattr( top, "line_trace" ) )
+      or bool( pre_ff_tokens )
+      or bool( post_ff_tokens )
+    )
+
+    tick_tokens = []
+    if is_pure_rtl:
+      tick_tokens.extend( update_tokens )
+    if s.print_line_trace and hasattr( top, "line_trace" ):
+      lt_step = engine.make_py_step( top.print_line_trace )
+      tick_tokens.append( ( "step", lt_step ) )
+    if is_pure_rtl and not has_trace:
+      # Defer `AdvanceCycle` to end of tick so `update + ff + flip +
+      # update` fuse into one contiguous Cranelift kernel.
+      tick_tokens.extend( ff_core_tokens )
+      tick_tokens.extend( update_tokens )
+      tick_tokens.append( ( "step", adv_step ) )
+    else:
+      tick_tokens.extend( ff_tokens )
+      tick_tokens.extend( update_tokens )
+    if inport_step is not None:
+      tick_tokens.append( ( "step", inport_step ) )
+
+    eval_tokens = []
+    if inport_step is not None:
+      eval_tokens.append( ( "step", inport_step ) )
+    eval_tokens.extend( update_tokens )
+
+    # Collect fused native segments across all 4 schedules for 1 compile
+    seg_irs  = []
+    seg_errs = []
+
+    def _plan_stream( tokens ):
+      plan    = []
+      run_ir  = []
+      run_err = ""
+
+      def _flush():
+        nonlocal run_ir, run_err
+        if run_ir:
+          sid = len( seg_irs )
+          seg_irs.append( run_ir )
+          seg_errs.append( run_err )
+          plan.append( ( "seg", sid ) )
+          run_ir  = []
+          run_err = ""
+
+      for tok in tokens:
+        if tok[0] == "ir":
+          # Flush at block boundary before exceeding 384 statements so
+          # Cranelift stays linear-time without ever splitting a block's
+          # local variables across two functions.
+          if run_ir and len( run_ir ) + len( tok[1] ) > 384:
+            _flush()
+          run_ir.extend( tok[1] )
+          if not run_err and tok[2]:
+            run_err = tok[2]
+        elif tok[0] == "step":
+          _flush()
+          plan.append( tok )
+        elif tok[0] == "hybrid_scc":
+          _flush()
+          _, sub_toks, w_bits, w_py, em = tok
+          sub_plan = _plan_stream( sub_toks )
+          plan.append( ( "hybrid_scc", sub_plan, w_bits, w_py, em ) )
+      _flush()
+      return plan
+
+    tick_plan = _plan_stream( tick_tokens )
+    eval_plan = _plan_stream( eval_tokens )
+    up_plan   = _plan_stream( update_tokens )
+    ff_plan   = _plan_stream( ff_tokens )
+
+    seg_step_ids = []
+    if seg_irs:
+      engine.set_signal_table( builder.signal_list )
+      seg_step_ids = engine.compile_native_steps(
+        seg_irs, builder.tables, seg_errs
+      )
+
+    def _materialize( plan ):
+      out = []
+      for item in plan:
+        if item[0] == "seg":
+          out.append( seg_step_ids[ item[1] ] )
+        elif item[0] == "step":
+          out.append( item[1] )
+        elif item[0] == "hybrid_scc":
+          _, sub_plan, w_bits, w_py, em = item
+          sub_steps = _materialize( sub_plan )
+          out.append( engine.make_scc_step( sub_steps, w_bits, w_py, em ) )
+      return out
+
+    tick_steps = _materialize( tick_plan )
+    eval_steps = _materialize( eval_plan )
+    up_steps   = _materialize( up_plan )
+    ff_steps   = _materialize( ff_plan )
+
+    engine.set_schedules( tick_steps, eval_steps, up_steps, ff_steps )
+    top._sim.is_pure_rtl  = is_pure_rtl
+    top._sim.method_ports = method_ports
+    top._sim.rust_stats   = {
+      "mode"            : "jit",
+      "compiled_blocks" : len( builder.compiled_blks ),
+      "python_blocks"   : len( builder.failed_blks ),
+      "failed_reasons"  : {
+        k.__name__: v for k, v in builder.failed_blks.items()
+      },
+      "signal_slots"    : len( builder.signal_list ),
+      "tick_segments"   : len( tick_steps ),
+    }
 
   def _bind_sim_methods( s, top, engine ):
     top.sim_tick   = engine.run_tick
