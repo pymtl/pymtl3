@@ -17,8 +17,10 @@ import pytest
 
 from pymtl3 import *
 from pymtl3.dsl.errors import UpblkCyclicError
-from pymtl3.passes.sim_rust import RustSimPassGroup
+from pymtl3.passes.sim_rust import RustCompiledPassGroup, RustSimPassGroup
 from pymtl3.stdlib.basic_rtl import RegEnRst
+
+PASS_GROUPS = [ RustSimPassGroup, RustCompiledPassGroup ]
 
 #-------------------------------------------------------------------------
 # 1. Slices, Self-Aliasing Slice Net, Constants, and Wide (> 64b) Nets/FFs
@@ -49,11 +51,12 @@ class SliceAndWideRTL( Component ):
       else:
         s.wide_reg <<= s.wide_in + s.wide_reg
 
-def test_slice_and_wide_equivalence():
+@pytest.mark.parametrize( "PassGroupCls", PASS_GROUPS )
+def test_slice_and_wide_equivalence( PassGroupCls ):
   ref = SliceAndWideRTL()
   dut = SliceAndWideRTL()
   ref.apply( DefaultPassGroup() )
-  dut.apply( RustSimPassGroup() )
+  dut.apply( PassGroupCls() )
   ref.sim_reset()
   dut.sim_reset()
 
@@ -106,11 +109,12 @@ class BitStructNetRTL( Component ):
       else:
         s.reg_pkt <<= s.in_pkt
 
-def test_bitstruct_nets_and_ffs():
+@pytest.mark.parametrize( "PassGroupCls", PASS_GROUPS )
+def test_bitstruct_nets_and_ffs( PassGroupCls ):
   ref = BitStructNetRTL()
   dut = BitStructNetRTL()
   ref.apply( DefaultPassGroup() )
-  dut.apply( RustSimPassGroup() )
+  dut.apply( PassGroupCls() )
   ref.sim_reset()
   dut.sim_reset()
 
@@ -150,11 +154,12 @@ class ConvergingSccRTL( Component ):
       s.b   @= s.a
       s.out @= s.b
 
-def test_scc_convergence():
+@pytest.mark.parametrize( "PassGroupCls", PASS_GROUPS )
+def test_scc_convergence( PassGroupCls ):
   ref = ConvergingSccRTL()
   dut = ConvergingSccRTL()
   ref.apply( DefaultPassGroup() )
-  dut.apply( RustSimPassGroup() )
+  dut.apply( PassGroupCls() )
   ref.sim_reset()
   dut.sim_reset()
 
@@ -180,9 +185,10 @@ class OscillatingLoopRTL( Component ):
     def up_2():
       s.b @= s.a
 
-def test_scc_cyclic_error():
+@pytest.mark.parametrize( "PassGroupCls", PASS_GROUPS )
+def test_scc_cyclic_error( PassGroupCls ):
   dut = OscillatingLoopRTL()
-  dut.apply( RustSimPassGroup() )
+  dut.apply( PassGroupCls() )
   with pytest.raises( UpblkCyclicError ):
     dut.sim_tick()
 
@@ -205,7 +211,8 @@ class VcdAccumRTL( Component ):
 
     s.out //= s.reg.out
 
-def test_inport_mutation_guard_and_vcd():
+@pytest.mark.parametrize( "PassGroupCls", PASS_GROUPS )
+def test_inport_mutation_guard_and_vcd( PassGroupCls ):
   with tempfile.TemporaryDirectory() as tmpdir:
     vcd_ref = os.path.join( tmpdir, "ref" )
     vcd_dut = os.path.join( tmpdir, "dut" )
@@ -213,7 +220,7 @@ def test_inport_mutation_guard_and_vcd():
     ref = VcdAccumRTL()
     dut = VcdAccumRTL()
     ref.apply( DefaultPassGroup( vcdwave=vcd_ref ) )
-    dut.apply( RustSimPassGroup( vcdwave=vcd_dut ) )
+    dut.apply( PassGroupCls( vcdwave=vcd_dut ) )
     ref.sim_reset()
     dut.sim_reset()
 
@@ -284,7 +291,8 @@ def test_inport_mutation_guard_and_vcd():
 # 5. Hybrid RTL+CL (ProcRTL + MagicMemoryCL) & Pure CL (ProcCL)
 #-------------------------------------------------------------------------
 
-def test_proc_rtl_and_cl_equivalence():
+@pytest.mark.parametrize( "PassGroupCls", PASS_GROUPS )
+def test_proc_rtl_and_cl_equivalence( PassGroupCls ):
   from examples.ex03_proc.NullXcel import NullXcelRTL
   from examples.ex03_proc.ProcCL import ProcCL
   from examples.ex03_proc.ProcRTL import ProcRTL
@@ -296,7 +304,7 @@ def test_proc_rtl_and_cl_equivalence():
     ref = TestHarness( ProcCls, NullXcelRTL )
     dut = TestHarness( ProcCls, NullXcelRTL )
     ref.apply( DefaultPassGroup() )
-    dut.apply( RustSimPassGroup() )
+    dut.apply( PassGroupCls() )
     ref.load( ubmark_vvadd_unopt.gen_mem_image() )
     dut.load( ubmark_vvadd_unopt.gen_mem_image() )
     ref.sim_reset()
@@ -308,3 +316,106 @@ def test_proc_rtl_and_cl_equivalence():
       assert dut.commit_inst == ref.commit_inst
     assert dut.done()
     assert dut.sim_cycle_count() == ref.sim_cycle_count()
+
+#-------------------------------------------------------------------------
+# 6. Dynamic Arrays (Bits + BitStruct), Bit Helpers, and sim_tick_n
+#-------------------------------------------------------------------------
+
+@bitstruct
+class RegEntry:
+  tag : Bits4
+  val : Bits16
+
+class DynArrayAndHelpersRTL( Component ):
+  def construct( s ):
+    s.wen     = InPort ( Bits1  )
+    s.waddr   = InPort ( Bits2  )
+    s.raddr   = InPort ( Bits2  )
+    s.wdata   = InPort ( RegEntry )
+    s.rdata   = OutPort( RegEntry )
+    s.helper  = OutPort( Bits16 )
+    s.dyn_bit = OutPort( Bits1  )
+
+    s.mem = [ Wire( RegEntry ) for _ in range( 4 ) ]
+    s.rf  = [ Wire( Bits16   ) for _ in range( 4 ) ]
+
+    @update_ff
+    def up_write():
+      if s.reset:
+        for i in range( 4 ):
+          s.mem[i] <<= RegEntry( 0, 0 )
+          s.rf[i]  <<= 0
+      elif s.wen:
+        s.mem[ s.waddr ] <<= s.wdata
+        s.rf[ s.waddr ]  <<= s.wdata.val ^ zext( s.wdata.tag, 16 )
+
+    @update
+    def up_read():
+      s.rdata @= s.mem[ s.raddr ]
+      raw     = s.rf[ s.raddr ]
+      ext_lo  = sext( raw[0:8], 16 )
+      hi_cat  = concat( raw[8:12], trunc( ext_lo, 4 ) )
+      r_flags = concat(
+        reduce_and( raw[0:4] ),
+        reduce_or ( raw[4:8] ),
+        reduce_xor( raw[8:16] ),
+        Bits1( 1 ) if ( raw > Bits16( 0x100 ) ) else Bits1( 0 ),
+      )
+      s.helper  @= zext( hi_cat, 16 ) ^ zext( r_flags, 16 )
+      s.dyn_bit @= raw[ s.raddr ]
+
+@pytest.mark.parametrize( "PassGroupCls", PASS_GROUPS )
+def test_dyn_arrays_and_bit_helpers( PassGroupCls ):
+  ref = DynArrayAndHelpersRTL()
+  dut = DynArrayAndHelpersRTL()
+  ref.apply( DefaultPassGroup() )
+  dut.apply( PassGroupCls() )
+  ref.sim_reset()
+  dut.sim_reset()
+
+  # Verify Tier 2 JIT actually compiles both blocks natively when active
+  if ( PassGroupCls is RustCompiledPassGroup
+       and hasattr( dut._sim, "rust_stats" ) ):
+    assert dut._sim.rust_stats["compiled_blocks"] == 2
+    assert dut._sim.rust_stats["python_blocks"]   == 0
+
+  for i in range( 40 ):
+    entry = RegEntry( ( i * 3 + 1 ) & 0xf, ( i * 0x1357 + 0xab ) & 0xffff )
+    for m in ( ref, dut ):
+      m.wen   @= 1 if ( i % 3 != 0 ) else 0
+      m.waddr @= i & 3
+      m.raddr @= ( i + 2 ) & 3
+      m.wdata @= entry
+    ref.sim_tick()
+    dut.sim_tick()
+    assert dut.rdata   == ref.rdata
+    assert dut.helper  == ref.helper
+    assert dut.dyn_bit == ref.dyn_bit
+
+class SelfDrivenCounterRTL( Component ):
+  def construct( s ):
+    s.out = OutPort( Bits32 )
+    s.acc = Wire   ( Bits32 )
+    s.out //= s.acc
+
+    @update_ff
+    def up_cnt():
+      if s.reset:
+        s.acc <<= Bits32( 1 )
+      else:
+        s.acc <<= ( s.acc * Bits32( 1664525 ) ) + Bits32( 1013904223 )
+
+@pytest.mark.parametrize( "PassGroupCls", PASS_GROUPS )
+def test_batched_sim_tick_n_equivalence( PassGroupCls ):
+  ref = SelfDrivenCounterRTL()
+  dut = SelfDrivenCounterRTL()
+  ref.apply( DefaultPassGroup() )
+  dut.apply( PassGroupCls() )
+  ref.sim_reset()
+  dut.sim_reset()
+
+  for _ in range( 250 ):
+    ref.sim_tick()
+  dut.sim_tick_n( 250 )
+  assert dut.out == ref.out
+  assert dut.sim_cycle_count() == ref.sim_cycle_count()
