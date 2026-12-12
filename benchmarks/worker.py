@@ -4,9 +4,24 @@ benchmarks/worker.py
 ========================================================================
 Subprocess worker that runs a single (benchmark, engine) configuration
 in an isolated Python process and outputs JSON timing & verification data.
+
+Supported engines:
+  - py-default          : Pure-Python PyMTL3 DefaultPassGroup + PythonBits
+  - py-mamba            : Pure-Python PyMTL3 Mamba2020 + PythonBits
+  - py-verilator        : PyMTL3 VerilogTranslationImportPass (-O3) + DefaultPassGroup
+  - chisel-verilator    : PyMTL3 -> Chisel 7 -> CIRCT firtool -> Verilator (-O3)
+  - rust-runtime        : yo-rust-sim RustSimPassGroup + pymtl3._rust.Bits (zero-JIT)
+  - rust-compiled       : yo-rust-sim RustCompiledPassGroup (Cranelift JIT, sim_tick)
+  - rust-compiled-batch : yo-rust-sim RustCompiledPassGroup (Cranelift JIT, sim_tick_n)
+  - cpp-runtime         : C++17 CppSimPassGroup + CppBits (zero-compile)
+  - cpp-compiled        : C++17 CppCompiledPassGroup (AOT C++17 -O3, sim_tick)
+  - cpp-compiled-batch  : C++17 CppCompiledPassGroup (AOT C++17 -O3, sim_tick_n)
 """
 import argparse
+import contextlib
 import gc
+import hashlib
+import io
 import json
 import os
 import statistics
@@ -19,22 +34,28 @@ if REPO_ROOT not in sys.path:
   sys.path.insert(0, REPO_ROOT)
 
 from pymtl3 import DefaultPassGroup
+from pymtl3.passes.backends.chisel import translate_chisel_and_import_verilator
 from pymtl3.passes.backends.verilog import (
     VerilogTranslationImportPass,
     VerilogVerilatorImportPass,
 )
 from pymtl3.passes.mamba import Mamba2020
 from pymtl3.passes.sim_cpp import CppCompiledPassGroup, CppSimPassGroup
+from pymtl3.passes.sim_rust import RustCompiledPassGroup, RustSimPassGroup
 from pymtl3.stdlib.test_utils.test_helpers import finalize_verilator
 
 from benchmarks.models import build_benchmark
 
 
 def get_pass_group(engine, cache_dir=None):
-  if engine in ("py-default", "py-verilator"):
+  if engine in ("py-default", "py-verilator", "chisel-verilator"):
     return DefaultPassGroup(linetrace=False)
   if engine == "py-mamba":
     return Mamba2020(print_line_trace=False)
+  if engine == "rust-runtime":
+    return RustSimPassGroup(linetrace=False)
+  if engine in ("rust-compiled", "rust-compiled-batch"):
+    return RustCompiledPassGroup(linetrace=False)
   if engine == "cpp-runtime":
     return CppSimPassGroup(linetrace=False)
   if engine in ("cpp-compiled", "cpp-compiled-batch"):
@@ -42,7 +63,7 @@ def get_pass_group(engine, cache_dir=None):
   raise ValueError(f"Unknown engine: {engine}")
 
 
-def run_once(bench_name, engine, cycles_override, cache_dir=None):
+def run_once(bench_name, engine, cycles_override, cache_dir=None, is_cold=False):
   kind, factory, default_cycles, _supports_mamba, _desc = build_benchmark(bench_name)
 
   gc.collect()
@@ -51,6 +72,7 @@ def run_once(bench_name, engine, cycles_override, cache_dir=None):
     vl_dir = os.path.join(cache_dir or "/tmp", f"verilator_{bench_name}")
     os.makedirs(vl_dir, exist_ok=True)
     os.chdir(vl_dir)
+  chisel_dir = os.path.join(cache_dir or "/tmp", f"chisel_{bench_name}")
 
   try:
     t_elab0 = time.perf_counter()
@@ -61,6 +83,11 @@ def run_once(bench_name, engine, cycles_override, cache_dir=None):
         model.set_metadata(VerilogTranslationImportPass.enable, True)
         model.set_metadata(VerilogVerilatorImportPass.fast, True)
         model = VerilogTranslationImportPass()(model)
+      elif engine == "chisel-verilator":
+        model.elaborate()
+        model, _sv, _sc = translate_chisel_and_import_verilator(
+            model, work_dir=chisel_dir, fast=True, reuse_sv=(not is_cold)
+        )
       pg = get_pass_group(engine, cache_dir=cache_dir)
       model.apply(pg)
       t_elab1 = time.perf_counter()
@@ -69,7 +96,7 @@ def run_once(bench_name, engine, cycles_override, cache_dir=None):
       model.sim_reset()
 
       t0 = time.perf_counter()
-      if engine == "cpp-compiled-batch":
+      if engine in ("cpp-compiled-batch", "rust-compiled-batch"):
         model.sim_tick_n(cycles)
       else:
         tick = model.sim_tick
@@ -78,8 +105,8 @@ def run_once(bench_name, engine, cycles_override, cache_dir=None):
       t1 = time.perf_counter()
 
       sig = int(model.sig_out)
-      stats = getattr(model._sim, "cpp_stats", None)
-      if engine == "py-verilator":
+      stats = getattr(model._sim, "cpp_stats", None) or getattr(model._sim, "rust_stats", None)
+      if engine in ("py-verilator", "chisel-verilator"):
         finalize_verilator(model)
       return {
           "apply_ms": (t_elab1 - t_elab0) * 1000.0,
@@ -88,7 +115,7 @@ def run_once(bench_name, engine, cycles_override, cache_dir=None):
           "cycles_per_sec": cycles / (t1 - t0),
           "signature": f"0x{sig:08x}",
           "verified": True,
-          "cpp_stats": stats,
+          "engine_stats": stats,
       }
 
     elif kind == "proc":
@@ -99,6 +126,12 @@ def run_once(bench_name, engine, cycles_override, cache_dir=None):
         model.proc.set_metadata(VerilogTranslationImportPass.enable, True)
         model.proc.set_metadata(VerilogVerilatorImportPass.fast, True)
         model = VerilogTranslationImportPass()(model)
+      elif engine == "chisel-verilator":
+        model.elaborate()
+        model, _sv, _sc = translate_chisel_and_import_verilator(
+            model, target_comp=model.proc, work_dir=chisel_dir, fast=True,
+            reuse_sv=(not is_cold),
+        )
       pg = get_pass_group(engine, cache_dir=cache_dir)
       model.apply(pg)
       t_elab1 = time.perf_counter()
@@ -115,12 +148,9 @@ def run_once(bench_name, engine, cycles_override, cache_dir=None):
       t1 = time.perf_counter()
 
       cycles = cyc_fn()
-      # Suppress ubmark.verify stdout
-      import io, contextlib
       with contextlib.redirect_stdout(io.StringIO()):
         ok = bool(ubmark.verify(model.mem.mem.mem))
       # Compute deterministic memory hash for cross-engine signature check
-      import hashlib
       raw_mem = model.mem.mem.mem
       if isinstance(raw_mem, (bytes, bytearray, memoryview)):
         sig_hex = hashlib.sha256(bytes(raw_mem)).hexdigest()[:16]
@@ -129,8 +159,8 @@ def run_once(bench_name, engine, cycles_override, cache_dir=None):
         for addr, val in sorted(raw_mem.items()):
           sig_val = ((sig_val * 1315423911) ^ (int(addr) << 8) ^ int(val)) & 0xffffffff
         sig_hex = f"{sig_val:08x}"
-      stats = getattr(model._sim, "cpp_stats", None)
-      if engine == "py-verilator":
+      stats = getattr(model._sim, "cpp_stats", None) or getattr(model._sim, "rust_stats", None)
+      if engine in ("py-verilator", "chisel-verilator"):
         finalize_verilator(model)
       return {
           "apply_ms": (t_elab1 - t_elab0) * 1000.0,
@@ -139,7 +169,7 @@ def run_once(bench_name, engine, cycles_override, cache_dir=None):
           "cycles_per_sec": cycles / (t1 - t0),
           "signature": f"0x{sig_hex}:{cycles}",
           "verified": ok,
-          "cpp_stats": stats,
+          "engine_stats": stats,
       }
 
     raise ValueError(f"Unknown benchmark kind: {kind}")
@@ -156,14 +186,18 @@ def main():
   p.add_argument("--cache-dir", default=None)
   args = p.parse_args()
 
-  # First run (also measures cold compile time for cpp-compiled)
-  first = run_once(args.bench, args.engine, args.cycles, cache_dir=args.cache_dir)
+  # First run (also measures cold compile / elaboration time)
+  first = run_once(
+      args.bench, args.engine, args.cycles, cache_dir=args.cache_dir, is_cold=True
+  )
 
   # Steady-state timed repeats
   sim_times = []
   apply_times = []
   for _ in range(args.repeats):
-    r = run_once(args.bench, args.engine, args.cycles, cache_dir=args.cache_dir)
+    r = run_once(
+        args.bench, args.engine, args.cycles, cache_dir=args.cache_dir, is_cold=False
+    )
     assert r["signature"] == first["signature"], (
         f"Non-deterministic signature: {r['signature']} != {first['signature']}"
     )
@@ -184,7 +218,7 @@ def main():
       "cycles_per_sec": round(cycles / (med_sim_ms / 1000.0), 1),
       "signature": first["signature"],
       "verified": first["verified"],
-      "cpp_stats": first["cpp_stats"],
+      "engine_stats": first["engine_stats"],
   }
   print(json.dumps(out))
 

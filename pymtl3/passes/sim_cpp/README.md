@@ -102,7 +102,7 @@ python pymtl3/passes/sim_cpp/build.py
 
 ### 2. Enable C++ `Bits` and Apply a C++ PassGroup
 
-Set `PYMTL_CPP_BITS=1` in the environment (when unset, PyMTL3 uses its original `PythonBits` unchanged):
+Set `PYMTL_CPP_BITS=1` in the environment to select `CppBits` (coexists cleanly with `yo-rust-sim`: `PYMTL_BITS=1` forces pure Python `Bits`, `PYMTL_CPP_BITS=1` selects `CppBits`, and leaving both unset uses `pymtl3._rust` if built or falls back to pure Python):
 
 ```python
 from pymtl3 import *
