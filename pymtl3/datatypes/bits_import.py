@@ -47,12 +47,25 @@ class Bits{0}(Bits):
 _bits_types[{0}] = b{0} = Bits{0}
 """
   except ImportError:
-    from .PythonBits import Bits
+    try:
+      from pymtl3._rust import Bits
 
-    # print("[default w/o Mamba] Use Python Bits")
-    # The action of a __slots__ declaration is limited to the class where it is defined.
-    # As a result, subclasses will have a __dict__ unless they also define __slots__.
-    bits_template = """
+      _bits_new = Bits.__new__
+      bits_template = """
+class Bits{0}(Bits):
+  __slots__ = ()
+  nbits = {0}
+  def __new__( cls, v=0, *, trunc_int=False ):
+    return _bits_new( cls, {0}, v, trunc_int )
+_bits_types[{0}] = b{0} = Bits{0}
+"""
+    except ImportError:
+      from .PythonBits import Bits
+
+      # print("[default w/o Mamba] Use Python Bits")
+      # The action of a __slots__ declaration is limited to the class where it is defined.
+      # As a result, subclasses will have a __dict__ unless they also define __slots__.
+      bits_template = """
 class Bits{0}(Bits):
   __slots__ = ( "_nbits", "_uint", "_next" )
   nbits = {0}
