@@ -60,7 +60,7 @@ use pyo3::types::{
 #[rustfmt::skip]
 pub const MAX_NBITS : u16   = 1023; // PyMTL3 upper bound (< 1024)
 #[rustfmt::skip]
-const     MAX_LIMBS : usize = 16; // ceil(1023 / 64) == 16 limbs
+pub(crate) const MAX_LIMBS : usize = 16; // ceil(1023 / 64) == 16 limbs
 
 // Heap-allocated fixed-length array of little-endian 64-bit limbs.
 type WideLimbs = Box<[u64]>;
@@ -961,6 +961,183 @@ impl Bits {
       BitsInner::Wide { data, .. } => &data.val,
       BitsInner::Narrow { .. } => unreachable!(),
     }
+  }
+
+  //----------------------------------------------------------------------
+  // Internal Simulation Runtime Helpers (`pub(crate)`)
+  //----------------------------------------------------------------------
+  // Used directly by `sim_engine.rs` (`FlipAll`, `NetCopy`, `SccLoop`)
+  // without crossing back through Python method dispatch.
+
+  // Commits `next` -> `val` in place at posedge (used by `FlipAll`).
+  #[inline(always)]
+  pub(crate) fn flip_in_place(&mut self) {
+    match &mut self.inner {
+      BitsInner::Narrow { val, next, .. } => *val = *next,
+      BitsInner::Wide { data, .. } => {
+        data.val.copy_from_slice(&data.next);
+      }
+    }
+  }
+
+  // Number of 64-bit words needed to snapshot this `Bits` value.
+  #[inline(always)]
+  pub(crate) fn num_words(&self) -> usize {
+    match &self.inner {
+      BitsInner::Narrow { .. } => 1,
+      BitsInner::Wide { data, .. } => data.val.len(),
+    }
+  }
+
+  // Copies current value words into `out[..self.num_words()]`.
+  #[inline(always)]
+  pub(crate) fn snapshot_words(&self, out: &mut [u64]) {
+    match &self.inner {
+      BitsInner::Narrow { val, .. } => out[0] = *val,
+      BitsInner::Wide { data, .. } => {
+        out[..data.val.len()].copy_from_slice(&data.val);
+      }
+    }
+  }
+
+  // Returns `true` iff current value matches `snap[..self.num_words()]`.
+  #[inline(always)]
+  pub(crate) fn matches_snapshot(&self, snap: &[u64]) -> bool {
+    match &self.inner {
+      BitsInner::Narrow { val, .. } => *val == snap[0],
+      BitsInner::Wide { data, .. } => {
+        data.val.as_ref() == &snap[..data.val.len()]
+      }
+    }
+  }
+
+  // Extracts bits `[lo .. lo + width)` into `out` (returns limb count).
+  // Reading into a stack `[u64; 16]` buffer first makes slice copies
+  // 100% safe even when `src` and `dst` alias the same `Bits` object.
+  #[inline]
+  pub(crate) fn read_slice_into(
+    &self,
+    lo: u16,
+    width: u16,
+    out: &mut [u64; MAX_LIMBS],
+  ) -> usize {
+    let start = lo as usize;
+    if width <= 64 {
+      let v = match &self.inner {
+        BitsInner::Narrow { val, .. } => (*val >> start) & mask64(width),
+        BitsInner::Wide { data, .. } => {
+          let w = start / 64;
+          let o = start % 64;
+          let lo_part = data.val[w] >> o;
+          let hi_part = if o != 0 && w + 1 < data.val.len() {
+            data.val[w + 1] << (64 - o)
+          } else {
+            0
+          };
+          (lo_part | hi_part) & mask64(width)
+        }
+      };
+      out[0] = v;
+      return 1;
+    }
+
+    let out_k = num_limbs(width);
+    let limbs = self.wide_limbs();
+    let word_off = start / 64;
+    let bit_off = start % 64;
+    for (i, slot) in out[..out_k].iter_mut().enumerate() {
+      let idx = word_off + i;
+      let lo_part =
+        if idx < limbs.len() { limbs[idx] >> bit_off } else { 0 };
+      let hi_part = if bit_off != 0 && idx + 1 < limbs.len() {
+        limbs[idx + 1] << (64 - bit_off)
+      } else {
+        0
+      };
+      *slot = lo_part | hi_part;
+    }
+    mask_wide(&mut out[..out_k], width);
+    out_k
+  }
+
+  // Writes pre-masked `src` words into bits `[lo .. lo + width)`.
+  #[inline]
+  pub(crate) fn write_slice_from(
+    &mut self,
+    lo: u16,
+    width: u16,
+    src: &[u64],
+  ) {
+    let start = lo as usize;
+    match &mut self.inner {
+      BitsInner::Narrow { nbits, val, .. } => {
+        if start == 0 && width == *nbits {
+          *val = src[0] & mask64(*nbits);
+        } else {
+          let m = mask64(width) << start;
+          *val = (*val & !m) | ((src[0] & mask64(width)) << start);
+        }
+      }
+      BitsInner::Wide { nbits, data } => {
+        if start == 0 && width == *nbits {
+          let k = data.val.len();
+          data.val[..src.len().min(k)]
+            .copy_from_slice(&src[..src.len().min(k)]);
+          for w in &mut data.val[src.len().min(k)..k] {
+            *w = 0;
+          }
+          mask_wide(&mut data.val, *nbits);
+        } else {
+          wide_set_slice(&mut data.val, start, width, src);
+        }
+      }
+    }
+  }
+
+  // Fast whole-signal copy (`dst @= src`) when `src` and `dst` are
+  // distinct `Bits` of identical bitwidth.
+  #[inline(always)]
+  pub(crate) fn copy_whole_from(&mut self, src: &Bits) {
+    match (&mut self.inner, &src.inner) {
+      (
+        BitsInner::Narrow { val: dst_v, .. },
+        BitsInner::Narrow { val: src_v, .. },
+      ) => {
+        *dst_v = *src_v;
+      }
+      (
+        BitsInner::Wide { data: dst_d, .. },
+        BitsInner::Wide { data: src_d, .. },
+      ) => {
+        dst_d.val.copy_from_slice(&src_d.val);
+      }
+      _ => {
+        let mut buf = [0u64; MAX_LIMBS];
+        let w = self.nbits_raw();
+        let k = src.read_slice_into(0, w, &mut buf);
+        self.write_slice_from(0, w, &buf[..k]);
+      }
+    }
+  }
+
+  // Converts a Python `int` to little-endian limbs for constant net
+  // writes (wide `> 64`-bit constants).
+  pub(crate) fn py_int_to_const_words(
+    obj: &Bound<'_, PyAny>,
+    nbits: u16,
+  ) -> PyResult<WideLimbs> {
+    let pi = to_py_int(obj)?;
+    py_int_to_wide_checked(&pi, nbits, true, false, "net const")
+  }
+
+  // Converts a Python `int` to a masked `u64` for narrow constant net
+  // writes (`<= 64`-bit constants).
+  pub(crate) fn py_int_to_const_u64(
+    obj: &Bound<'_, PyAny>,
+    nbits: u16,
+  ) -> PyResult<u64> {
+    let pi = to_py_int(obj)?;
+    py_int_to_u64_checked(&pi, nbits, true, false, "net const")
   }
 
   fn to_py_uint<'py>(

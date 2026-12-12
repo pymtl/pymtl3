@@ -4,17 +4,19 @@
 // Root entrypoint for the optional `pymtl3._rust` native Python extension
 // compiled via PyO3.
 //
-// In PyO3, all Rust code that shares internal types (such as `Bits` and,
-// in the future, simulation engines) lives in one crate and compiles into
-// a single shared library (`pymtl3/_rust.abi3.so`). Python modules import
-// only the symbols they need and transparently fall back to pure Python
-// when `_rust` is absent or `PYMTL_BITS=1` is set.
+// In PyO3, all Rust code that shares internal types (`Bits`, Kosaraju
+// scheduler, zero-JIT `RustSimEngine`, and future JIT backends) lives in
+// one crate and compiles into a single shared library
+// (`pymtl3/_rust.abi3.so`). Python modules import only the symbols they
+// need and transparently fall back to pure Python when `_rust` is absent
+// or `PYMTL_BITS=1` is set.
 //
 // Author : Yanghui Ou
 //   Date : Dec 10, 2026; Dec 11, 2026
 
 mod bits;
 mod scheduler;
+mod sim_engine;
 
 use pyo3::prelude::*;
 
@@ -36,6 +38,7 @@ use pyo3::prelude::*;
 #[rustfmt::skip]
 fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
   m.add_class::<bits::Bits>()?;
+  m.add_class::<sim_engine::RustSimEngine>()?;
   m.add_function(wrap_pyfunction!(bits::concat,               m)?)?;
   m.add_function(wrap_pyfunction!(bits::zext,                 m)?)?;
   m.add_function(wrap_pyfunction!(bits::sext,                 m)?)?;
