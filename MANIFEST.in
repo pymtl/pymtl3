@@ -1,0 +1,4 @@
+include Cargo.toml Cargo.lock rustfmt.toml
+include .cargo/config.toml
+recursive-include rust *.rs
+global-exclude target/* *.so *.pyd *.dylib

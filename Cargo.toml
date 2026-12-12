@@ -1,0 +1,23 @@
+[package]
+name = "pymtl3-rust"
+version = "0.1.0"
+edition = "2021"
+description = "Optional Rust acceleration backend for PyMTL3"
+license = "BSD-3-Clause"
+
+[lib]
+name = "_rust"
+path = "rust/lib.rs"
+crate-type = ["cdylib"]
+
+[features]
+default = ["abi3"]
+abi3 = ["pyo3/abi3-py39"]
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["extension-module"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

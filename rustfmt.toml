@@ -1,0 +1,6 @@
+edition              = "2021"
+tab_spaces           = 2
+max_width            = 74
+newline_style        = "Unix"
+use_small_heuristics = "Max"
+reorder_imports      = true

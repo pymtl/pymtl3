@@ -28,3 +28,8 @@ htmlcov/
 coverage.xml
 
 *.vcd
+
+# Rust extension build artifacts
+/target/
+pymtl3/_rust*.so
+pymtl3/_rust*.pyd
