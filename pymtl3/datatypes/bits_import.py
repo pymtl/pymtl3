@@ -34,6 +34,19 @@ class Bits{0}(Bits):
     return super().__init__( {0}, v, trunc_int )
 _bits_types[{0}] = b{0} = Bits{0}
 """
+elif os.getenv("PYMTL_CPP_BITS") == "1":
+  from ._cpp_ext import load_cpp_ext as _load_cpp_ext
+  Bits = _load_cpp_ext().Bits
+
+  _bits_new = Bits.__new__
+  bits_template = """
+class Bits{0}(Bits):
+  __slots__ = ()
+  nbits = {0}
+  def __new__( cls, v=0, *, trunc_int=False ):
+    return _bits_new( cls, {0}, v, trunc_int )
+_bits_types[{0}] = b{0} = Bits{0}
+"""
 else:
   try:
     from mamba import Bits

@@ -7,6 +7,7 @@
 
 import copy
 import os
+import platform
 import subprocess
 from textwrap import fill, indent
 
@@ -251,6 +252,7 @@ class VerilogVerilatorImportConfigs( BasePassConfigs ):
 
   def create_vl_cmd( s ):
     top_module  = f"--top-module {s.translated_top_module}"
+    prefix      = f"--prefix V{s.translated_top_module}"
     src         = s.translated_source_file
     mk_dir      = f"--Mdir {s.vl_mk_dir}"
     # flist       = "" if s.is_default("v_flist") else \
@@ -275,7 +277,7 @@ class VerilogVerilatorImportConfigs( BasePassConfigs ):
     warnings    = s._create_vl_warning_cmd()
 
     all_opts = [
-      top_module, mk_dir, include, en_assert, opt_level, loop_unroll,
+      top_module, prefix, mk_dir, include, en_assert, opt_level, loop_unroll,
       # stmt_unroll, trace, warnings, flist, src, coverage,
       stmt_unroll, trace, warnings, src, vlibs, coverage,
       line_cov, toggle_cov,
@@ -316,10 +318,16 @@ class VerilogVerilatorImportConfigs( BasePassConfigs ):
     # of the second ...
     # (7/9/2020): Use -O0 by default so that normally the tests are super fast and don't corrupt cffi,
     # but when the user gives a "fast" flag, it uses -O1.
-    if s.fast:
+    if platform.system() == "Darwin":
+      opt = "-O3" if s.fast else "-O0"
+      c_flags = f"{opt} -std=c++20 -fPIC -shared"
+      compiler = "clang++"
+    elif s.fast:
       c_flags = "-O1 -fno-guess-branch-probability -fno-reorder-blocks -fno-if-conversion -fno-if-conversion2 -fno-dce -fno-delayed-branch -fno-dse -fno-auto-inc-dec -fno-branch-count-reg -fno-combine-stack-adjustments -fno-cprop-registers -fno-forward-propagate -fno-inline-functions-called-once -fno-ipa-profile -fno-ipa-pure-const -fno-ipa-reference -fno-move-loop-invariants -fno-omit-frame-pointer -fno-split-wide-types -fno-tree-bit-ccp -fno-tree-ccp -fno-tree-ch -fno-tree-coalesce-vars -fno-tree-copy-prop -fno-tree-dce -fno-tree-dominator-opts -fno-tree-dse -fno-tree-fre -fno-tree-phiprop -fno-tree-pta -fno-tree-scev-cprop -fno-tree-sink -fno-tree-slsr -fno-tree-sra -fno-tree-ter -fno-tree-reassoc -fPIC -fno-gnu-unique -shared"
+      compiler = "g++"
     else:
       c_flags = "-O0 -fno-guess-branch-probability -fno-reorder-blocks -fno-if-conversion -fno-if-conversion2 -fno-dce -fno-delayed-branch -fno-dse -fno-auto-inc-dec -fno-branch-count-reg -fno-combine-stack-adjustments -fno-cprop-registers -fno-forward-propagate -fno-inline-functions-called-once -fno-ipa-profile -fno-ipa-pure-const -fno-ipa-reference -fno-move-loop-invariants -fno-omit-frame-pointer -fno-split-wide-types -fno-tree-bit-ccp -fno-tree-ccp -fno-tree-ch -fno-tree-coalesce-vars -fno-tree-copy-prop -fno-tree-dce -fno-tree-dominator-opts -fno-tree-dse -fno-tree-fre -fno-tree-phiprop -fno-tree-pta -fno-tree-scev-cprop -fno-tree-sink -fno-tree-slsr -fno-tree-sra -fno-tree-ter -fno-tree-reassoc -fPIC -fno-gnu-unique -shared"
+      compiler = "g++"
 
     if not s.is_default("c_flags"):
       c_flags += f" {expand(s.c_flags)}"
@@ -332,7 +340,7 @@ class VerilogVerilatorImportConfigs( BasePassConfigs ):
     coverage = "-DVM_COVERAGE" if s.vl_coverage or \
                                   s.vl_line_coverage or \
                                   s.vl_toggle_coverage else ""
-    return f"g++ {c_flags} {c_include_path} {ld_flags}"\
+    return f"{compiler} {c_flags} {c_include_path} {ld_flags}"\
            f" -o {out_file} {c_src_files} {ld_libs} {coverage}"
 
   def vprint( s, msg, nspaces = 0, use_fill = False ):
@@ -356,22 +364,27 @@ class VerilogVerilatorImportConfigs( BasePassConfigs ):
   def _get_all_includes( s ):
     includes = copy.copy(s.c_include_path)
 
-    # Try to obtain verilator include path either from environment variable
-    # or from `pkg-config`
+    # Try to obtain verilator include path from env var, pkg-config, or verilator --getenv
     vl_include_dir = os.environ.get("PYMTL_VERILATOR_INCLUDE_DIR")
     if vl_include_dir is None:
-      get_dir_cmd = ["pkg-config", "--variable=includedir", "verilator"]
       try:
+        get_dir_cmd = ["pkg-config", "--variable=includedir", "verilator"]
         vl_include_dir = \
-            subprocess.check_output(get_dir_cmd, stderr = subprocess.STDOUT).strip()
-        vl_include_dir = vl_include_dir.decode('ascii')
-      except OSError as e:
-        vl_include_dir_msg = \
+            subprocess.check_output(get_dir_cmd, stderr = subprocess.STDOUT).strip().decode('ascii')
+      except OSError:
+        try:
+          vl_root = subprocess.check_output(
+              ["verilator", "--getenv", "VERILATOR_ROOT"],
+              stderr=subprocess.STDOUT,
+          ).strip().decode('ascii')
+          vl_include_dir = os.path.join(vl_root, "include")
+        except (OSError, subprocess.CalledProcessError) as e:
+          vl_include_dir_msg = \
 """\
 Cannot locate the include directory of verilator. Please make sure either \
-$PYMTL_VERILATOR_INCLUDE_DIR is set or `pkg-config` has been configured properly!
+$PYMTL_VERILATOR_INCLUDE_DIR is set or `pkg-config` / `verilator` is in PATH!
 """
-        raise OSError(fill(vl_include_dir_msg)) from e
+          raise OSError(fill(vl_include_dir_msg)) from e
 
     # Add verilator include path
     s.vl_include_dir = vl_include_dir

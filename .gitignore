@@ -33,3 +33,12 @@ coverage.xml
 /target/
 pymtl3/_rust*.so
 pymtl3/_rust*.pyd
+
+# Local virtual environments & compiled C++ simulation extension binaries
+.venv/
+pymtl3/passes/sim_cpp/_pymtl3_cpp_sim*.so
+pymtl3/passes/sim_cpp/*.o
+
+# Chisel / scala-cli build caches
+.scala-build/
+.bsp/
