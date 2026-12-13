@@ -8,7 +8,20 @@ CppCompiledPassGroup vs PyMTL3's original DefaultPassGroup.
 import pytest
 
 from pymtl3 import *
+from pymtl3.datatypes import Bits
+from pymtl3.datatypes._cpp_ext import load_cpp_ext
 from pymtl3.dsl.errors import UpblkCyclicError
+
+try:
+  _cpp_ext = load_cpp_ext()
+except ImportError:
+  pytest.skip(
+      "_pymtl3_cpp_sim extension not built; run "
+      "`python pymtl3/passes/sim_cpp/build.py` to enable C++ sim tests",
+      allow_module_level=True,
+  )
+
+_HAS_CPP_BITS = issubclass(Bits, _cpp_ext.Bits)
 from pymtl3.passes.sim_cpp import (
     CppCompiledPassGroup,
     CppGenDAGPass,
@@ -29,7 +42,16 @@ from examples.ex03_proc.ubmark.proc_ubmark_vvadd_opt import ubmark_vvadd_opt
 from examples.ex03_proc.ubmark.proc_ubmark_vvadd_unopt import ubmark_vvadd_unopt
 
 
-PASS_GROUPS = [CppSimPassGroup, CppCompiledPassGroup]
+PASS_GROUPS = [
+    CppSimPassGroup,
+    pytest.param(
+        CppCompiledPassGroup,
+        marks=pytest.mark.skipif(
+            not _HAS_CPP_BITS,
+            reason="CppCompiledPassGroup requires PYMTL_CPP_BITS=1",
+        ),
+    ),
+]
 
 
 @pytest.mark.parametrize("pg_cls", PASS_GROUPS)
@@ -218,6 +240,39 @@ def test_bitstruct_and_nested_list_fields(pg_cls):
   dut.sim_tick()
   assert dut.a == 21
   assert dut.b == 22
+
+
+@pytest.mark.parametrize("pg_cls", PASS_GROUPS)
+def test_scalar_bitstruct_subfield_connect( pg_cls ):
+  @bitstruct
+  class Header:
+    src: Bits4
+    dst: Bits4
+
+  @bitstruct
+  class Packet:
+    hdr    : Header
+    payload: Bits16
+
+  class Top( Component ):
+    def construct( s ):
+      s.in_pkt  = InPort ( Packet )
+      s.out_dst = OutPort( Bits4  )
+      s.out_pay = OutPort( Bits16 )
+
+      s.out_dst //= s.in_pkt.hdr.dst
+      s.out_pay //= s.in_pkt.payload
+
+  dut = Top()
+  dut.apply( pg_cls() )
+  dut.sim_reset()
+  dut.in_pkt @= Packet( Header( 3, 9 ), 0x1234 )
+  dut.sim_eval_combinational()
+  assert dut.out_dst == 9
+  assert dut.out_pay == 0x1234
+  dut.sim_tick()
+  assert dut.out_dst == 9
+  assert dut.out_pay == 0x1234
 
 
 @pytest.mark.parametrize("pg_cls", PASS_GROUPS)

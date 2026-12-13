@@ -47,8 +47,9 @@ def _resolve_live_signal(sig, signal_object_mapping):
         lo, hi = lo + sl.start, lo + sl.stop
     else:
       live = getattr(live, step._dsl._my_name)
-      for idx in step._dsl._my_indices:
-        live = live[idx]
+      if step._dsl._my_indices:
+        for idx in step._dsl._my_indices:
+          live = live[idx]
 
   return live, lo, hi
 
