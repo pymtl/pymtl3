@@ -77,6 +77,72 @@ Output metadata populated on the translated component:
 
 ---
 
+## Side-by-Side Examples (PyMTL3 RTL → Chisel 7 Scala)
+
+Full runnable `.py` / `.scala` example pairs (all verified end-to-end with `scala-cli` + Chisel 7.17.0 + CIRCT `firtool`) live in [`examples/`](examples/README.md):
+
+| Example | PyMTL3 Source | Generated Chisel 7 | Highlights |
+|---|---|---|---|
+| 1. Combinational ALU | [01_alu_comb.py](examples/01_alu_comb.py) | [01_alu_comb.scala](examples/01_alu_comb.scala) | `when`/`.elsewhen`/`.otherwise`, wrapping `*`, bounded dynamic shifts, `concat`, `reduce_*` |
+| 2. Sequential MAC | [02_mac_seq.py](examples/02_mac_seq.py) | [02_mac_seq.scala](examples/02_mac_seq.scala) | `@update_ff` + `withClock(clk) { Reg(...) }`, explicit reset, backing output register |
+| 3. Streaming Struct Pipe | [03_bitstruct_ifc.py](examples/03_bitstruct_ifc.py) | [03_bitstruct_ifc.scala](examples/03_bitstruct_ifc.scala) | `@bitstruct` → `Bundle`, `RecvIfcRTL`/`SendIfcRTL` flattening, `PacketPipeRTL_Packed` |
+| 4. 2×2 Systolic Array | [04_systolic_array.py](examples/04_systolic_array.py) | [04_systolic_array.scala](examples/04_systolic_array.scala) | 2D `Seq.fill`, `for`-loop `TmpVar` XOR accumulator, structural mesh wiring |
+
+### Quick Preview: `MacUnitRTL` ([02_mac_seq.py](examples/02_mac_seq.py) → [02_mac_seq.scala](examples/02_mac_seq.scala))
+
+**Input PyMTL3 RTL:**
+
+```python
+class MacUnitRTL(Component):
+  def construct(s):
+    s.en = InPort(Bits1)
+    s.clear = InPort(Bits1)
+    s.a = InPort(Bits32)
+    s.b = InPort(Bits32)
+    s.acc = OutPort(Bits32)
+    s.prod = Wire(Bits32)
+
+    @update
+    def up_mul():
+      s.prod @= s.a * s.b
+
+    @update_ff
+    def up_acc():
+      if s.reset | s.clear:
+        s.acc <<= 0
+      elif s.en:
+        s.acc <<= s.acc + s.prod
+```
+
+**Generated Chisel 7 (Scala):**
+
+```scala
+class MacUnitRTL extends RawModule {
+  val a = IO(Input(UInt(32.W)))
+  val acc = IO(Output(UInt(32.W)))
+  val b = IO(Input(UInt(32.W)))
+  val clear = IO(Input(UInt(1.W)))
+  val clk = IO(Input(Clock()))
+  val en = IO(Input(UInt(1.W)))
+  val reset = IO(Input(UInt(1.W)))
+  val prod = WireDefault(0.U.asTypeOf(UInt(32.W)))
+  val _reg_acc = withClock(clk) { Reg(UInt(32.W)) }
+  acc := _reg_acc
+  withClock(clk) {
+    // @update_ff up_acc
+    when ((((reset) | (clear)) =/= 0.U)) {
+      _reg_acc := 0.U(32.W)
+    } .elsewhen ((en =/= 0.U)) {
+      _reg_acc := ((_reg_acc) + (prod))
+    }
+  }
+  // @update up_mul
+  prod := (((a) * (b))(31, 0))
+}
+```
+
+---
+
 ## Quick Start & Standard Chisel Toolchain Usage
 
 ### 1. Translate a PyMTL3 Component to Standalone Chisel (`scala-cli`)
