@@ -371,7 +371,7 @@ class VerilogVerilatorImportConfigs( BasePassConfigs ):
         get_dir_cmd = ["pkg-config", "--variable=includedir", "verilator"]
         vl_include_dir = \
             subprocess.check_output(get_dir_cmd, stderr = subprocess.STDOUT).strip().decode('ascii')
-      except OSError:
+      except (OSError, subprocess.CalledProcessError):
         try:
           vl_root = subprocess.check_output(
               ["verilator", "--getenv", "VERILATOR_ROOT"],
