@@ -16,6 +16,9 @@ Supported engines:
   - cpp-runtime         : C++17 CppSimPassGroup + CppBits (zero-compile)
   - cpp-compiled        : C++17 CppCompiledPassGroup (AOT C++17 -O3, sim_tick)
   - cpp-compiled-batch  : C++17 CppCompiledPassGroup (AOT C++17 -O3, sim_tick_n)
+
+Author : Moyang Wang
+  Date : Dec 15, 2026
 """
 import argparse
 import contextlib

@@ -36,8 +36,8 @@
 //   on `sim_tick()`, and `FastBatchPlan` runs `init_up` once followed by
 //   `n` native `[ff_only, up]` iterations on `sim_tick_n(n)`.
 //
-// Author : Yanghui Ou
-//   Date : Dec 11, 2026
+// Author : Yanghui Ou, Moyang Wang
+//   Date : Dec 11, 2026; Dec 15, 2026
 
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::collections::HashMap;

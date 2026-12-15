@@ -1,3 +1,13 @@
+//========================================================================
+// cpp_sim_engine.cpp
+//========================================================================
+// C++17 native PyMTL3 simulation engine with 64B-aligned split-width SoA
+// arenas, epoch-tracked dirty-inport gating, zero-copy ping-pong batching,
+// and automatic detach-on-dealloc memory safety.
+//
+// Author : Moyang Wang
+//   Date : Dec 15, 2026
+
 #include "cpp_sim_engine.h"
 #include "cpp_bits.h"
 #include "cpp_bits_abi.h"

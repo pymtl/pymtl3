@@ -7,8 +7,8 @@ PyMTL3's native `DefaultPassGroup` across pure RTL, slices, wide Bits,
 BitStructs, combinational SCCs, cyclic loop detection, InPort guards,
 VCD generation, hybrid RTL+CL (`ProcRTL`), and pure CL (`ProcCL`).
 
-Author : Yanghui Ou
-  Date : Dec 11, 2026
+Author : Yanghui Ou, Moyang Wang
+  Date : Dec 11, 2026; Dec 15, 2026
 """
 import os
 import tempfile

@@ -10,6 +10,9 @@ Diverse PyMTL3 hardware models for benchmarking Python vs C++ engines:
   5. proc_rtl_vvadd   - Hybrid RTL+CL 5-stage RISC-V ProcRTL + MagicMemoryCL
   6. proc_cl_vvadd    - Pure CL RISC-V ProcCL + MagicMemoryCL
   7. large_netlist    - Large-scale 1,000-stage register+ALU chain
+
+Author : Moyang Wang
+  Date : Dec 15, 2026
 """
 from pymtl3 import *
 from pymtl3.stdlib.basic_rtl import RegRst

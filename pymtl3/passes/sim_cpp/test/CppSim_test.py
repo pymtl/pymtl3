@@ -4,6 +4,9 @@ CppSim_test.py
 ========================================================================
 Comprehensive correctness and equivalence tests for CppSimPassGroup and
 CppCompiledPassGroup vs PyMTL3's original DefaultPassGroup.
+
+Author : Moyang Wang
+  Date : Dec 15, 2026
 """
 import pytest
 

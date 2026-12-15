@@ -1,3 +1,13 @@
+//========================================================================
+// cpp_bits.cpp
+//========================================================================
+// Fixed-bitwidth C++17 `CppBitsObject` implementation with inline narrow
+// storage, wide multi-limb arithmetic, zero-copy SoA arena attach/detach,
+// and monotonic `g_py_write_epoch` dirty-inport tracking.
+//
+// Author : Moyang Wang
+//   Date : Dec 15, 2026
+
 #include "cpp_bits.h"
 #include <algorithm>
 #include <cstdio>

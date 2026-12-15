@@ -22,6 +22,9 @@ Engines compared:
 Usage:
   .venv/bin/python benchmarks/run_benchmarks.py
   .venv/bin/python benchmarks/run_benchmarks.py --benches pipeline_64 proc_rtl_vvadd
+
+Author : Moyang Wang
+  Date : Dec 15, 2026
 """
 import argparse
 import json

@@ -15,8 +15,8 @@ arbitrary Python objects, unsupported wide arithmetic) raises
 `UnsupportedRTL` and seamlessly stays a `PyCallable` step sharing the
 exact same live `Bits` memory with zero marshaling.
 
-Author : Yanghui Ou
-  Date : Dec 11, 2026
+Author : Yanghui Ou, Moyang Wang
+  Date : Dec 11, 2026; Dec 15, 2026
 """
 import ast
 import builtins

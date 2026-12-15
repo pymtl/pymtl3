@@ -5,6 +5,9 @@ ChiselTranslator.py
 Translates a PyMTL3 RTL component hierarchy (using PyMTL3's type-checked
 Structural RTLIR L4 and Behavioral RTLIR L5) into idiomatic, standard
 Chisel (Scala) source code compatible with Chisel 6/7 + CIRCT firtool.
+
+Author : Moyang Wang
+  Date : Dec 15, 2026
 """
 from collections import defaultdict
 import math

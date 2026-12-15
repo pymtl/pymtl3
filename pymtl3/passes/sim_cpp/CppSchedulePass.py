@@ -3,6 +3,9 @@
 CppSchedulePass.py
 ========================================================================
 C++-accelerated DAG net generation and Kosaraju SCC scheduling pass.
+
+Author : Moyang Wang
+  Date : Dec 15, 2026
 """
 import re
 

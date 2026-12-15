@@ -13,6 +13,9 @@ extern "C" {
 // =========================================================================
 // CppBitsObject — Shared ABI between _pymtl3_cpp_sim and JIT C++ kernels
 // =========================================================================
+// Author : Moyang Wang
+//   Date : Dec 15, 2026
+//
 // Three zero-overhead storage modes (zero extra bytes in CppBitsObject!):
 //   1. Standalone narrow (nwords == 1, big_val == nullptr):
 //        val and next live inline in the object.

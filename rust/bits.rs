@@ -41,8 +41,8 @@
 //     `__setitem__`) extract/validate RHS *before* calling `borrow_mut()`
 //     so self-aliasing (`b @= b`, `b <<= b`, `b[:] = b`) never panics.
 //
-// Author : Yanghui Ou
-//   Date : Dec 10, 2026; Dec 11, 2026
+// Author : Yanghui Ou, Moyang Wang
+//   Date : Dec 10, 2026; Dec 11, 2026; Dec 15, 2026
 
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};

@@ -10,8 +10,8 @@ recording structured net specs for `RustSimEngine`'s native `NetCopy`.
 `RustSchedulePass` runs Kosaraju SCC, condensation-DAG topological sort,
 and intra-SCC BFS heuristic ordering in Rust via `pymtl3._rust`.
 
-Author : Yanghui Ou
-  Date : Dec 11, 2026
+Author : Yanghui Ou, Moyang Wang
+  Date : Dec 11, 2026; Dec 15, 2026
 """
 import os
 import re
