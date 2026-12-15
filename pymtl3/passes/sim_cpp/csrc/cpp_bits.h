@@ -4,6 +4,10 @@
 
 extern PyTypeObject CppBitsType;
 
+// Monotonic counter incremented whenever Python mutates any CppBitsObject via @=
+// or slice @=; used by CppSimEngine for sound dirty-inport gating.
+extern uint64_t g_py_write_epoch;
+
 // Fast constructors for internal C++ use
 CppBitsObject* CppBits_NewU64(uint32_t nbits, uint64_t val);
 CppBitsObject* CppBits_NewBig(uint32_t nbits);

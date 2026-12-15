@@ -14,6 +14,7 @@ Author : Yanghui Ou
   Date : Dec 11, 2026
 """
 import os
+import re
 
 from pymtl3 import _rust
 from pymtl3.datatypes import Bits, is_bitstruct_class
@@ -94,6 +95,12 @@ class RustGenDAGPass( GenDAGPass ):
 # RustSchedulePass
 #-------------------------------------------------------------------------
 
+_NAT_RE = re.compile( r"(\d+)" )
+
+def _natural_key( text ):
+  parts = _NAT_RE.split( text )
+  return tuple( int( p ) if p.isdigit() else p for p in parts )
+
 class RustSchedulePass( BasePass ):
 
   def __call__( s, top ):
@@ -113,14 +120,19 @@ class RustSchedulePass( BasePass ):
 
     def _blk_sort_key( blk ):
       if blk in net_specs:
-        return ( 1, "", blk.__name__ )
+        return ( 1, "", (), blk.__name__ )
       try:
         host = repr( top.get_update_block_host_component( blk ) )
       except Exception:
         host = ""
-      return ( 0, host, blk.__name__ )
+      code_obj = getattr( blk, "__code__", None )
+      code_key = (
+        f"{code_obj.co_filename}:{code_obj.co_firstlineno}:{blk.__name__}"
+        if code_obj is not None else blk.__name__
+      )
+      return ( 0, code_key, _natural_key( host ), blk.__name__ )
 
-    # Deterministic node ordering + host-qualified names for Rust Kosaraju
+    # Deterministic natural-order template-grouped nodes for Rust Kosaraju
     nodes      = sorted( V, key=_blk_sort_key )
     node_to_id = { blk: i for i, blk in enumerate( nodes ) }
     node_names = []
@@ -212,7 +224,21 @@ class RustSchedulePass( BasePass ):
     top._sched.update_schedule     = []
 
   def _schedule_ff_and_flips( s, top ):
-    top._sched.schedule_ff           = list( top.get_all_update_ff() )
+    def _ff_sort_key( blk ):
+      try:
+        host = repr( top.get_update_block_host_component( blk ) )
+      except Exception:
+        host = ""
+      code_obj = getattr( blk, "__code__", None )
+      code_key = (
+        f"{code_obj.co_filename}:{code_obj.co_firstlineno}:{blk.__name__}"
+        if code_obj is not None else blk.__name__
+      )
+      return ( code_key, _natural_key( host ), blk.__name__ )
+
+    top._sched.schedule_ff           = sorted(
+      top.get_all_update_ff(), key=_ff_sort_key
+    )
     top._sched.schedule_posedge_flip = []
     top._sched.rust_flip_signals     = [
       x for x in top._dsl.all_signals if x._dsl.needs_double_buffer

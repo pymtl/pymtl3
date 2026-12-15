@@ -95,6 +95,7 @@ pub(crate) struct JitStorage {
   _modules: Vec<JITModule>,
   _u32_tables: Vec<Box<[u32]>>,
   _u64_consts: Vec<Box<[u64]>>,
+  pub total_code_bytes: usize,
 }
 
 impl JitStorage {
@@ -103,6 +104,7 @@ impl JitStorage {
       _modules: Vec::new(),
       _u32_tables: Vec::new(),
       _u64_consts: Vec::new(),
+      total_code_bytes: 0,
     }
   }
 }
@@ -1713,6 +1715,9 @@ pub(crate) fn compile_segments(
       module.define_function(fid, &mut ctx).map_err(|e| {
         PyValueError::new_err(format!("Define {name}: {e}"))
       })?;
+      if let Some(cc) = ctx.compiled_code() {
+        storage.total_code_bytes += cc.code_buffer().len();
+      }
       module.clear_context(&mut ctx);
       chunk_ids.push(fid);
     }

@@ -419,3 +419,127 @@ def test_batched_sim_tick_n_equivalence( PassGroupCls ):
   dut.sim_tick_n( 250 )
   assert dut.out == ref.out
   assert dut.sim_cycle_count() == ref.sim_cycle_count()
+
+
+#-------------------------------------------------------------------------
+# Arena / Compiler Soundness Regression Tests (ISCA PC Audit)
+#-------------------------------------------------------------------------
+
+def test_ping_pong_64bit_only_odd_cycles():
+  class Stage64( Component ):
+    def construct( s ):
+      s.in_ = InPort( Bits64 )
+      s.out = OutPort( Bits64 )
+      @update_ff
+      def up_ff():
+        if s.reset:
+          s.out <<= 0
+        else:
+          s.out <<= s.in_ + 1
+
+  class Chain64( Component ):
+    def construct( s, N=8 ):
+      s.seed = Wire( Bits64 )
+      s.elems = [ Stage64() for _ in range( N ) ]
+      s.out = OutPort( Bits64 )
+      s.elems[0].in_ //= s.seed
+      for i in range( 1, N ):
+        s.elems[i].in_ //= s.elems[i-1].out
+      @update_ff
+      def up_seed():
+        if s.reset:
+          s.seed <<= 1
+        else:
+          s.seed <<= s.seed + 3
+      @update
+      def up_out():
+        s.out @= s.elems[N-1].out
+
+  ref = Chain64( 8 )
+  ref.apply( DefaultPassGroup() )
+  dut = Chain64( 8 )
+  dut.apply( RustCompiledPassGroup() )
+
+  for n in ( 1, 3, 7, 15, 31 ):
+    ref.sim_reset()
+    dut.sim_reset()
+    for _ in range( n ):
+      ref.sim_tick()
+    dut.sim_tick_n( n )
+    assert int( dut.out ) == int( ref.out ), f"Mismatch at odd n={n}: {int(dut.out)} != {int(ref.out)}"
+
+
+def test_if_conversion_intra_branch_war_hazard():
+  class WarHazard( Component ):
+    def construct( s ):
+      s.cond = InPort( Bits1 )
+      s.x = InPort( Bits32 )
+      s.y = InPort( Bits32 )
+      s.a = OutPort( Bits32 )
+      s.b = OutPort( Bits32 )
+      @update
+      def up_war():
+        s.b @= 10
+        if s.cond:
+          s.a @= s.b + 1
+          s.b @= s.x
+        else:
+          s.b @= s.y
+          s.a @= s.b + 2
+
+  ref = WarHazard()
+  ref.apply( DefaultPassGroup() )
+  dut = WarHazard()
+  dut.apply( RustCompiledPassGroup() )
+  ref.sim_reset()
+  dut.sim_reset()
+
+  for cond, x, y in ( (0, 5, 20), (1, 7, 30), (0, 11, 40), (1, 13, 50) ):
+    ref.cond @= cond; ref.x @= x; ref.y @= y
+    dut.cond @= cond; dut.x @= x; dut.y @= y
+    ref.sim_tick()
+    dut.sim_tick()
+    assert int( dut.a ) == int( ref.a ) and int( dut.b ) == int( ref.b )
+
+
+def test_cross_iteration_comb_ff_no_unsound_fusion():
+  class CrossIterNode( Component ):
+    def construct( s ):
+      s.a = InPort( Bits32 )
+      s.b = InPort( Bits32 )
+      s.w = OutPort( Bits32 )
+      s.q = OutPort( Bits32 )
+      @update
+      def up_comb():
+        s.w @= s.a ^ 0x5a5a5a5a
+      @update_ff
+      def up_ff():
+        if s.reset:
+          s.q <<= 1
+        else:
+          s.q <<= s.w + s.b
+
+  class CrossIterRing( Component ):
+    def construct( s, N=8 ):
+      s.nodes = [ CrossIterNode() for _ in range( N ) ]
+      s.out = OutPort( Bits32 )
+      for i in range( N ):
+        s.nodes[i].a //= s.nodes[i].q
+        s.nodes[i].b //= s.nodes[(i + 1) % N].w
+      @update
+      def up_out():
+        acc = Bits32( 0 )
+        for i in range( N ):
+          acc ^= s.nodes[i].q
+        s.out @= acc
+
+  ref = CrossIterRing( 8 )
+  ref.apply( DefaultPassGroup() )
+  dut = CrossIterRing( 8 )
+  dut.apply( RustCompiledPassGroup() )
+  ref.sim_reset()
+  dut.sim_reset()
+  for _ in range( 25 ):
+    ref.sim_tick()
+  dut.sim_tick_n( 25 )
+  assert int( dut.out ) == int( ref.out )

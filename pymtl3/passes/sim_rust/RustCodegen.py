@@ -112,6 +112,7 @@ class RustJitBuilder:
     s.signal_list   = []
     s._sig_to_slot  = {}
     s.tables        = []
+    s.table_is_u32  = []
     s._table_cache  = {}
 
     s._live_ids = set()
@@ -146,11 +147,27 @@ class RustJitBuilder:
     return slot
 
   def intern_table( s, slot_list ):
-    key = tuple( slot_list )
+    has_u32 = any( s.signal_list[sl].nbits <= 32 for sl in slot_list )
+    has_u64 = any( 32 < s.signal_list[sl].nbits <= 64 for sl in slot_list )
+    if has_u32 and has_u64:
+      raise UnsupportedRTL( "Heterogeneous <=32b and 33..64b dynamic signal array" )
+    key = ( "arr", tuple( slot_list ) )
     tid = s._table_cache.get( key )
     if tid is None:
       tid = len( s.tables )
       s.tables.append( list( slot_list ) )
+      is_u32 = all( s.signal_list[sl].nbits <= 32 for sl in slot_list )
+      s.table_is_u32.append( is_u32 )
+      s._table_cache[key] = tid
+    return tid
+
+  def intern_u32_table( s, u32_list ):
+    key = ( "u32", tuple( u32_list ) )
+    tid = s._table_cache.get( key )
+    if tid is None:
+      tid = len( s.tables )
+      s.tables.append( list( u32_list ) )
+      s.table_is_u32.append( True )
       s._table_cache[key] = tid
     return tid
 

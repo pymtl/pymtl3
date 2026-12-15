@@ -10,8 +10,8 @@ Operates in place on the exact same live `Bits` and `BitStruct` objects
 seen by Python `@update`, `@update_ff`, `@update_once`, greenlets,
 `VcdGenerationPass`, and `line_trace()`.
 
-Author : Yanghui Ou
-  Date : Dec 11, 2026
+Author : Yanghui Ou, Moyang Wang
+  Date : Dec 15, 2026
 """
 from copy import deepcopy
 import re
@@ -28,6 +28,14 @@ from pymtl3.passes.tracing.CLLineTracePass import CLLineTracePass
 from pymtl3.passes.tracing.PrintTextWavePass import PrintTextWavePass
 from pymtl3.passes.tracing.VcdGenerationPass import VcdGenerationPass
 
+from .RustArenaOpt import (
+  RustArenaLayout,
+  RustBlockIR,
+  compute_observer_comb_indices,
+  discover_rolled_batches,
+  find_fusable_comb_ff_pairs,
+  lower_rolled_batch_ir,
+)
 from .RustCodegen import RustJitBuilder
 from .RustSchedulePass import _NetBlkPlaceholder
 
@@ -287,12 +295,21 @@ def _make_py_net_fallback( writer, readers, sig_map ):
 class RustPrepareSimPass( PrepareSimPass ):
 
   def __init__( s, print_line_trace=True, reset_active_high=True,
-                   compile_rtl=False ):
+                   compile_rtl=False, arena_opt=True,
+                   enable_rolling=True, enable_fusion=True,
+                   enable_observer_elision=True, enable_ping_pong=True,
+                   enable_align64=True ):
     super().__init__(
       print_line_trace  = print_line_trace,
       reset_active_high = reset_active_high,
     )
-    s.compile_rtl = compile_rtl and _rust.has_jit()
+    s.compile_rtl             = compile_rtl and _rust.has_jit()
+    s.arena_opt               = arena_opt
+    s.enable_rolling          = enable_rolling
+    s.enable_fusion           = enable_fusion
+    s.enable_observer_elision = enable_observer_elision
+    s.enable_ping_pong        = enable_ping_pong
+    s.enable_align64          = enable_align64
 
   def __call__( s, top ):
     if hasattr( top, "sim_reset" ):
@@ -317,7 +334,10 @@ class RustPrepareSimPass( PrepareSimPass ):
     top.lock_in_simulation()
 
     if s.compile_rtl:
-      s._build_compiled_schedules( top, engine )
+      if s.arena_opt:
+        s._build_arena_compiled_schedules( top, engine )
+      else:
+        s._build_compiled_schedules( top, engine )
     else:
       s._build_engine_schedules( top, engine )
     s._bind_sim_methods( top, engine )
@@ -792,6 +812,536 @@ class RustPrepareSimPass( PrepareSimPass ):
       },
       "signal_slots"    : len( builder.signal_list ),
       "tick_segments"   : len( tick_steps ),
+      "jit_code_bytes"  : engine.jit_code_bytes(),
+    }
+
+  #-----------------------------------------------------------------------
+  # Tier 2+: Split-Width SoA Arena + 128-bit SIMD Cranelift JIT Schedules
+  #-----------------------------------------------------------------------
+
+  def _entries_to_ir( s, entries, builder ):
+    stmts = []
+    for src_obj, src_lo, dst_obj, dst_lo, width, cval in entries:
+      dslot = builder.intern_signal( dst_obj )
+      if src_obj is None:
+        if width <= 64:
+          v = int( cval ) & ( ( 1 << width ) - 1 )
+          if dst_lo == 0 and width == dst_obj.nbits and dst_obj.nbits <= 64:
+            stmts.append( ( "ss", dslot, False, width, ( "c", v ) ) )
+          else:
+            stmts.append( ( "slc", dslot, dst_lo, width, ( "c", v ) ) )
+        else:
+          val   = int( cval ) & ( ( 1 << width ) - 1 )
+          nw    = ( width + 63 ) // 64
+          words = [
+            ( val >> ( 64 * i ) ) & 0xffffffffffffffff
+            for i in range( nw )
+          ]
+          stmts.append( ( "ncw", dslot, dst_lo, width, words ) )
+      else:
+        sslot = builder.intern_signal( src_obj )
+        stmts.append( ( "ncs", dslot, dst_lo, sslot, src_lo, width ) )
+    return stmts
+
+  def _build_arena_compiled_schedules( s, top, engine ):
+    sig_map   = top._sim.signal_object_mapping
+    net_specs = top._dag.rust_net_specs
+    builder   = RustJitBuilder( top, sig_map )
+
+    # Collect flip leaves first so RustBlockIR knows FF signals
+    flip_bits = []
+    flip_py   = []
+    seen_flip = set()
+    for sig in top._sched.rust_flip_signals:
+      live, _, _ = _resolve_live_signal( sig, sig_map )
+      _collect_flip_leaves( live, flip_bits, flip_py, seen_flip )
+    flip_ids = { id( b ) for b in flip_bits }
+
+    has_py_blocks = False
+
+    def _lower_blks_p1( blks ):
+      nonlocal has_py_blocks
+      toks = []
+      for blk in blks:
+        if isinstance( blk, _NetBlkPlaceholder ):
+          writer, readers = net_specs[blk]
+          if not readers:
+            continue
+          entries = _lower_net_to_entries( writer, readers, sig_map )
+          if entries is not None:
+            if entries:
+              # Intern signals eagerly so ArenaLayout sees them
+              for src_obj, _slo, dst_obj, _dlo, _w, _cv in entries:
+                builder.intern_signal( dst_obj )
+                if src_obj is not None:
+                  builder.intern_signal( src_obj )
+              toks.append( ( "net", entries ) )
+          else:
+            has_py_blocks = True
+            py_fn = _make_py_net_fallback( writer, readers, sig_map )
+            toks.append( ( "step", engine.make_py_step( py_fn ) ) )
+        else:
+          ir = builder.try_compile_block( blk, is_ff=False )
+          if ir is not None:
+            bir = RustBlockIR( blk, False, ir, builder.signal_list, flip_ids )
+            toks.append( ( "block_ir", bir ) )
+          else:
+            has_py_blocks = True
+            toks.append( ( "step", engine.make_py_step( blk ) ) )
+      return toks
+
+    # 1. Phase 1: Compile update & FF blocks into RustBlockIR
+    up_p1 = []
+    for item in top._sched.rust_schedule_items:
+      if item[0] == "blk":
+        up_p1.extend( _lower_blks_p1( [ item[1] ] ) )
+      else:
+        _, scc_blks, watch_vars, err_msg = item
+        sub_p1 = _lower_blks_p1( scc_blks )
+        watch_bits = []
+        watch_py   = []
+        seen_ids   = set()
+        for var in watch_vars:
+          host, attr, lidx, live = _resolve_watch_target( var, sig_map )
+          if not _collect_watch_bits( live, watch_bits, seen_ids ):
+            has_clone = (
+              issubclass( var._dsl.Type, Bits )
+              or is_bitstruct_class( var._dsl.Type )
+            )
+            watch_py.append( ( host, attr, lidx, has_clone ) )
+        if not watch_py and all( t[0] in ( "block_ir", "net" ) for t in sub_p1 ):
+          for wb in watch_bits:
+            builder.intern_signal( wb )
+          up_p1.append( ( "native_scc", sub_p1, watch_bits, err_msg ) )
+        else:
+          has_py_blocks = True
+          up_p1.append( ( "hybrid_scc", sub_p1, watch_bits, watch_py, err_msg ) )
+
+    pre_ff_tokens = []
+    if top.has_metadata( VcdGenerationPass.vcd_func ):
+      pre_ff_tokens.append( (
+        "step", engine.make_py_step( top.get_metadata( VcdGenerationPass.vcd_func ) )
+      ) )
+    if top.has_metadata( PrintTextWavePass.textwave_func ):
+      tw_fn = top.get_metadata( PrintTextWavePass.textwave_func )
+      pre_ff_tokens.append( ( "step", engine.make_py_step( tw_fn ) ) )
+    if top.has_metadata( VerilogTBGenPass.vtbgen_hooks ):
+      for hook in top.get_metadata( VerilogTBGenPass.vtbgen_hooks ):
+        pre_ff_tokens.append( ( "step", engine.make_py_step( hook ) ) )
+
+    ff_core_p1 = []
+    for ff_blk in top._sched.schedule_ff:
+      ir = builder.try_compile_block( ff_blk, is_ff=True )
+      if ir is not None:
+        bir = RustBlockIR( ff_blk, True, ir, builder.signal_list, flip_ids )
+        ff_core_p1.append( ( "block_ir", bir ) )
+      else:
+        has_py_blocks = True
+        ff_core_p1.append( ( "step", engine.make_py_step( ff_blk ) ) )
+
+    # Intern all flip_bits so wide_flip_slots are always valid
+    for b in flip_bits:
+      builder.intern_signal( b )
+
+    # 2. Phase 2: Template-Guided Loop Rolling + Comb->FF Fusion + Arena Layout
+    if s.enable_rolling:
+      up_p2, comb_batches, bid = discover_rolled_batches(
+        up_p1, is_ff=False, batch_counter_start=0, min_batch=4, top=top
+      )
+      ff_core_p2, ff_batches, _ = discover_rolled_batches(
+        ff_core_p1, is_ff=True, batch_counter_start=bid, min_batch=4, top=top
+      )
+    else:
+      up_p2, comb_batches = up_p1, []
+      ff_core_p2, ff_batches = ff_core_p1, []
+
+    # Protect top-level ports (including flattened BitStruct leaves) from Comb->FF fusion elision
+    protected_ids = set()
+    def _add_protected( obj ):
+      if isinstance( obj, RsBits ):
+        protected_ids.add( id( obj ) )
+      elif hasattr( obj, "__dict__" ) and hasattr( obj.__class__, "__bitstruct_fields__" ):
+        for fn in obj.__class__.__bitstruct_fields__:
+          _add_protected( getattr( obj, fn ) )
+    for sig in top._dsl.all_signals:
+      if sig.is_top_level_signal() and sig.get_host_component() is top:
+        live, _, _ = _resolve_live_signal( sig, sig_map )
+        _add_protected( live )
+
+    if s.enable_fusion and comb_batches and ff_batches:
+      fused_pairs = find_fusable_comb_ff_pairs(
+        up_p2, ff_core_p2, protected_ids=protected_ids
+      )
+    else:
+      fused_pairs = []
+
+    ff_to_fused   = { fb.batch_id: ( cb, mp ) for cb, fb, mp in fused_pairs }
+    fused_comb_ids = { cb.batch_id for cb, _fb, _mp in fused_pairs }
+
+    arena = RustArenaLayout( flip_bits, align64=s.enable_align64 )
+    arena.plan_from_batches(
+      ff_batches, comb_batches, fused_pairs, builder.signal_list, flip_bits
+    )
+
+    # 3. Phase 3: Emit Arena IR tokens
+    def _emit_p2_tokens( p2_toks, fused_ff_mode=False, skip_comb_ids=None ):
+      out = []
+      for tok in p2_toks:
+        k = tok[0]
+        if k == "block_ir":
+          out.append( ( "ir", tok[1].stmts, "" ) )
+        elif k == "rolled":
+          batch = tok[1]
+          if skip_comb_ids and not batch.is_ff and batch.batch_id in skip_comb_ids:
+            continue
+          f_comb, f_map = (
+            ff_to_fused.get( batch.batch_id, ( None, None ) )
+            if ( fused_ff_mode and batch.is_ff ) else ( None, None )
+          )
+          rolled_st = lower_rolled_batch_ir(
+            batch, arena, builder, fused_comb=f_comb, comb_to_ff_map=f_map
+          )
+          if rolled_st is not None:
+            out.append( ( "ir", [ rolled_st ], "" ) )
+          else:
+            for b in batch.blocks:
+              out.append( ( "ir", b.stmts, "" ) )
+        elif k == "net":
+          ir = s._entries_to_ir( tok[1], builder )
+          if ir:
+            out.append( ( "ir", ir, "" ) )
+        elif k == "native_scc":
+          _, sub_p1, watch_bits, em = tok
+          sub_emitted = _emit_p2_tokens( sub_p1 )
+          body_ir = []
+          for st in sub_emitted:
+            body_ir.extend( st[1] )
+          w_slots = [ builder.intern_signal( b ) for b in watch_bits ]
+          out.append( ( "ir", [ ( "scc", w_slots, body_ir ) ], em ) )
+        elif k == "hybrid_scc":
+          _, sub_p1, w_bits, w_py, em = tok
+          sub_emitted = _emit_p2_tokens( sub_p1 )
+          out.append( ( "hybrid_scc", sub_emitted, w_bits, w_py, em ) )
+        else:
+          out.append( tok )
+      return out
+
+    update_tokens  = _emit_p2_tokens( up_p2 )
+    ff_core_tokens = _emit_p2_tokens( ff_core_p2, fused_ff_mode=False )
+
+    wide_flip_slots = [
+      builder.intern_signal( b ) for b in flip_bits if b.nbits > 64
+    ]
+    n_ff32 = len( arena.ff32_objs )
+    n_ff64 = len( arena.ff64_objs )
+    flip_ir_stmt = ( "flip_arena", n_ff32, n_ff64, wide_flip_slots )
+
+    if flip_bits and not flip_py:
+      ff_core_tokens.append( ( "ir", [ flip_ir_stmt ], "" ) )
+    elif flip_bits or flip_py:
+      ff_core_tokens.append(
+        ( "step", engine.make_flip_step( flip_bits, flip_py ) )
+      )
+
+    method_ports = top.get_all_object_filter(
+      lambda x: isinstance( x, MethodPort )
+    )
+    is_pure_rtl = (
+      len( method_ports ) == 0 and len( top.get_all_update_once() ) == 0
+    )
+
+    adv_step       = engine.make_advance_cycle_step()
+    post_ff_tokens = []
+    if ( method_ports
+         and top.has_metadata( CLLineTracePass.clear_cl_trace_func ) ):
+      cl_fn = top.get_metadata( CLLineTracePass.clear_cl_trace_func )
+      post_ff_tokens.append( ( "step", engine.make_py_step( cl_fn ) ) )
+
+    ff_tokens = (
+      pre_ff_tokens
+      + ff_core_tokens
+      + [ ( "step", adv_step ) ]
+      + post_ff_tokens
+    )
+
+    # Top-level InPort identity check
+    inport_entries = []
+    for x in top._dsl.all_signals:
+      if ( x.is_input_value_port()
+           and x.is_top_level_signal()
+           and x.get_host_component() is top ):
+        container, key, is_list, expected = sig_map[x]
+        msg = f"Please use @= to assign top level InPort top.{repr( x )[2:]}"
+        if is_list:
+          inport_entries.append( ( container, None, key, expected, msg ) )
+        else:
+          inport_entries.append( ( container, key, 0, expected, msg ) )
+
+    inport_step = (
+      engine.make_inport_check_step( inport_entries )
+      if inport_entries else None
+    )
+
+    has_trace = (
+      ( s.print_line_trace and hasattr( top, "line_trace" ) )
+      or bool( pre_ff_tokens )
+      or bool( post_ff_tokens )
+    )
+
+    tick_tokens = []
+    if is_pure_rtl:
+      tick_tokens.extend( update_tokens )
+    if s.print_line_trace and hasattr( top, "line_trace" ):
+      lt_step = engine.make_py_step( top.print_line_trace )
+      tick_tokens.append( ( "step", lt_step ) )
+    if is_pure_rtl and not has_trace:
+      tick_tokens.extend( ff_core_tokens )
+      tick_tokens.extend( update_tokens )
+      tick_tokens.append( ( "step", adv_step ) )
+    else:
+      tick_tokens.extend( ff_tokens )
+      tick_tokens.extend( update_tokens )
+    if inport_step is not None:
+      tick_tokens.append( ( "step", inport_step ) )
+
+    eval_tokens = []
+    if inport_step is not None:
+      eval_tokens.append( ( "step", inport_step ) )
+    eval_tokens.extend( update_tokens )
+
+    # Plan Cranelift segments across all schedules (1 shared JITModule)
+    seg_irs  = []
+    seg_errs = []
+
+    def _plan_stream( tokens ):
+      plan    = []
+      run_ir  = []
+      run_err = ""
+
+      def _flush():
+        nonlocal run_ir, run_err
+        if run_ir:
+          sid = len( seg_irs )
+          seg_irs.append( run_ir )
+          seg_errs.append( run_err )
+          plan.append( ( "seg", sid ) )
+          run_ir  = []
+          run_err = ""
+
+      for tok in tokens:
+        if tok[0] == "ir":
+          if run_ir and len( run_ir ) + len( tok[1] ) > 384:
+            _flush()
+          run_ir.extend( tok[1] )
+          if not run_err and tok[2]:
+            run_err = tok[2]
+        elif tok[0] == "step":
+          _flush()
+          plan.append( tok )
+        elif tok[0] == "hybrid_scc":
+          _flush()
+          _, sub_toks, w_bits, w_py, em = tok
+          sub_plan = _plan_stream( sub_toks )
+          plan.append( ( "hybrid_scc", sub_plan, w_bits, w_py, em ) )
+      _flush()
+      return plan
+
+    tick_plan = _plan_stream( tick_tokens )
+    eval_plan = _plan_stream( eval_tokens )
+    up_plan   = _plan_stream( update_tokens )
+    ff_plan   = _plan_stream( ff_tokens )
+
+    # 4. Fast Pure-RTL Arena Plan: Dirty-Inport Gating + Comb->FF Fusion +
+    #    Dead Observer-Comb Elision + Fused Ping-Pong Batch Loop!
+    fast_plan_sids = None
+    batch_spec     = None
+    ping_pong_safe = False
+
+    if ( is_pure_rtl and not has_py_blocks and not has_trace and not flip_py
+         and all( t[0] == "ir" for t in update_tokens )
+         and all( t[0] == "ir" for t in ff_core_tokens ) ):
+      all_uncond_ff = set()
+      has_dyn_arr   = False
+      def _tok_has_dyn_arr( tok ):
+        if tok[0] == "block_ir":
+          return bool( tok[1].has_dynamic_array )
+        if tok[0] == "native_scc":
+          return any( _tok_has_dyn_arr( st ) for st in tok[1] )
+        return False
+      for tok in ff_core_p2:
+        if tok[0] == "block_ir":
+          all_uncond_ff.update( tok[1].uncond_ff_write_ids )
+          if tok[1].has_dynamic_array:
+            has_dyn_arr = True
+        elif tok[0] == "rolled":
+          all_uncond_ff.update( tok[1].uncond_ff_write_ids )
+      for tok in up_p2:
+        if _tok_has_dyn_arr( tok ):
+          has_dyn_arr = True
+
+      # Also disqualify ping-pong if any lowered IR statement accesses a
+      # <=64b FF through canonical `ptrs_arg` (NetCopySlice / SliceSetDyn).
+      ff_narrow_slots = {
+        builder._sig_to_slot[ id( b ) ]
+        for b in flip_bits
+        if b.nbits <= 64 and id( b ) in builder._sig_to_slot
+      }
+      def _uses_canonical_ff_ptr( stmts ):
+        for st in stmts:
+          if not isinstance( st, tuple ) or not st:
+            continue
+          tag = st[0]
+          if tag == "nc":
+            # ("nc", dst_slot, dst_lo, src_slot, src_lo, width, const_val)
+            if st[1] in ff_narrow_slots or ( st[3] >= 0 and st[3] in ff_narrow_slots ):
+              return True
+          elif tag == "ssd":
+            # ("ssd", slot, nb, width, lo_expr, val_expr)
+            if st[1] in ff_narrow_slots:
+              return True
+          elif tag == "if":
+            if _uses_canonical_ff_ptr( st[2] ) or _uses_canonical_ff_ptr( st[3] ):
+              return True
+          elif tag == "scc":
+            if _uses_canonical_ff_ptr( st[1] ):
+              return True
+        return False
+
+      has_wide_ff = len( wide_flip_slots ) > 0
+      has_canon_ff = (
+        any( _uses_canonical_ff_ptr( t[1] ) for t in update_tokens )
+        or any( _uses_canonical_ff_ptr( t[1] ) for t in ff_core_tokens )
+      )
+      ping_pong_safe = (
+        s.enable_ping_pong
+        and not has_wide_ff
+        and not has_dyn_arr
+        and not has_canon_ff
+        and ( n_ff32 > 0 or n_ff64 > 0 )
+        and all( id( b ) in all_uncond_ff for b in flip_bits )
+      )
+
+      init_up_stmts = []
+      init_err = ""
+      for t in update_tokens:
+        init_up_stmts.extend( t[1] )
+        if not init_err and t[2]:
+          init_err = t[2]
+
+      if fused_pairs:
+        ff_fused_toks = _emit_p2_tokens( ff_core_p2, fused_ff_mode=True )
+        up_post_toks  = _emit_p2_tokens(
+          up_p2, fused_ff_mode=False, skip_comb_ids=fused_comb_ids
+        )
+      else:
+        ff_fused_toks = _emit_p2_tokens( ff_core_p2, fused_ff_mode=False )
+        up_post_toks  = update_tokens
+
+      ff_fused_stmts = []
+      for t in ff_fused_toks:
+        ff_fused_stmts.extend( t[1] )
+
+      tick_ff_up_stmts = list( ff_fused_stmts )
+      if flip_bits:
+        tick_ff_up_stmts.append( flip_ir_stmt )
+      for t in up_post_toks:
+        tick_ff_up_stmts.extend( t[1] )
+
+      if s.enable_observer_elision:
+        obs_idxs = compute_observer_comb_indices( up_p2, ff_core_p2 )
+      else:
+        obs_idxs = set()
+
+      ff_feeding_up_p2 = [
+        tok for idx, tok in enumerate( up_p2 ) if idx not in obs_idxs
+      ]
+      ff_feeding_toks = _emit_p2_tokens(
+        ff_feeding_up_p2, fused_ff_mode=False, skip_comb_ids=fused_comb_ids
+      )
+      ff_feeding_stmts = []
+      for t in ff_feeding_toks:
+        ff_feeding_stmts.extend( t[1] )
+
+      # Always register fast_arena_plan (compile_arena_steps chunks large
+      # unrolled IR into Vec<NativeArenaFn> so irregular/unrolled designs retain
+      # epoch dirty-inport gating and single-update sim_tick_n batching).
+      # Emit the single-function fused batch_loop when compact (<= 2048 stmts).
+      init_sid = len( seg_irs )
+      seg_irs.append( init_up_stmts )
+      seg_errs.append( init_err )
+      tick_sid = len( seg_irs )
+      seg_irs.append( tick_ff_up_stmts )
+      seg_errs.append( init_err )
+      fast_plan_sids = ( init_sid, tick_sid, init_err )
+      if ( len( init_up_stmts ) <= 2048
+           and len( tick_ff_up_stmts ) <= 2048 ):
+        batch_spec = (
+          ff_fused_stmts,
+          ff_feeding_stmts,
+          init_up_stmts,
+          ping_pong_safe,
+          n_ff32,
+          n_ff64,
+          wide_flip_slots,
+        )
+
+    # 5. Attach Split-Width SoA Arenas & Compile in ONE Cranelift Module!
+    seg_step_ids = []
+    if seg_irs or batch_spec is not None:
+      engine.set_arena_layout(
+        arena.ff32_objs,
+        arena.comb32_objs,
+        arena.ff64_objs,
+        arena.comb64_objs,
+        builder.signal_list,
+      )
+      seg_step_ids = engine.compile_arena_steps(
+        seg_irs, builder.tables, builder.table_is_u32, seg_errs, batch_spec
+      )
+
+    def _materialize( plan ):
+      out = []
+      for item in plan:
+        if item[0] == "seg":
+          out.append( seg_step_ids[ item[1] ] )
+        elif item[0] == "step":
+          out.append( item[1] )
+        elif item[0] == "hybrid_scc":
+          _, sub_plan, w_bits, w_py, em = item
+          sub_steps = _materialize( sub_plan )
+          out.append( engine.make_scc_step( sub_steps, w_bits, w_py, em ) )
+      return out
+
+    tick_steps = _materialize( tick_plan )
+    eval_steps = _materialize( eval_plan )
+    up_steps   = _materialize( up_plan )
+    ff_steps   = _materialize( ff_plan )
+
+    engine.set_schedules( tick_steps, eval_steps, up_steps, ff_steps )
+    if fast_plan_sids is not None:
+      init_sid, tick_sid, init_err = fast_plan_sids
+      engine.set_fast_arena_plan(
+        seg_step_ids[init_sid],
+        seg_step_ids[tick_sid],
+        inport_step,
+        init_err,
+      )
+
+    top._sim.is_pure_rtl  = is_pure_rtl
+    top._sim.method_ports = method_ports
+    top._sim.rust_stats   = {
+      "mode"            : "jit-arena",
+      "compiled_blocks" : len( builder.compiled_blks ),
+      "python_blocks"   : len( builder.failed_blks ),
+      "failed_reasons"  : {
+        k.__name__: v for k, v in builder.failed_blks.items()
+      },
+      "signal_slots"    : len( builder.signal_list ),
+      "tick_segments"   : len( tick_steps ),
+      "rolled_batches"  : len( comb_batches ) + len( ff_batches ),
+      "fused_pairs"     : len( fused_pairs ),
+      "ping_pong_safe"  : ping_pong_safe,
+      "jit_code_bytes"  : engine.jit_code_bytes(),
     }
 
   def _bind_sim_methods( s, top, engine ):

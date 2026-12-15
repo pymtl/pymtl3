@@ -6,6 +6,8 @@
 
 using namespace pymtl3_cpp;
 
+uint64_t g_py_write_epoch = 1;
+
 namespace {
 
 constexpr size_t FREELIST_MAX = 2048;
@@ -214,16 +216,12 @@ bool extract_pylong_to_words(PyObject* obj, uint32_t nbits, bool allow_signed,
     return true;
 }
 
-inline const uint64_t* get_val_ptr(const CppBitsObject* b) noexcept {
-    return (b->nwords == 1) ? &b->val : b->big_val;
-}
-
-inline uint64_t* get_val_ptr_mut(CppBitsObject* b) noexcept {
-    return (b->nwords == 1) ? &b->val : b->big_val;
-}
-
-inline uint64_t* get_next_ptr_mut(CppBitsObject* b) noexcept {
-    return (b->nwords == 1) ? &b->next : b->big_next;
+inline const uint64_t* get_val_words(const CppBitsObject* b, uint64_t& scratch) noexcept {
+    if (b->nwords == 1) {
+        scratch = bits_read_u64(b);
+        return &scratch;
+    }
+    return b->big_val;
 }
 
 // Wide limb comparison: returns -1, 0, +1
@@ -324,7 +322,7 @@ bool assign_rhs_to_words(PyObject* v, uint32_t nbits, uint32_t nwords,
             return false;
         }
         if (nwords == 1) {
-            dst_words[0] = rhs->val;
+            dst_words[0] = bits_read_u64(rhs);
         } else {
             std::memcpy(dst_words, rhs->big_val, nwords * sizeof(uint64_t));
         }
@@ -357,7 +355,7 @@ bool assign_rhs_to_words(PyObject* v, uint32_t nbits, uint32_t nwords,
         }
         const auto* rhs = reinterpret_cast<const CppBitsObject*>(bits_obj);
         if (nwords == 1) {
-            dst_words[0] = rhs->val;
+            dst_words[0] = bits_read_u64(rhs);
         } else {
             std::memcpy(dst_words, rhs->big_val, nwords * sizeof(uint64_t));
         }
@@ -397,15 +395,15 @@ bool unpack_binop(PyObject* lhs, PyObject* rhs, BinOpOperands& op, const char* o
         }
         op.nbits = a->nbits;
         op.nwords = a->nwords;
-        op.a_ptr = get_val_ptr(a);
-        op.b_ptr = get_val_ptr(b);
+        op.a_ptr = get_val_words(a, op.a_buf[0]);
+        op.b_ptr = get_val_words(b, op.b_buf[0]);
         return true;
     }
     if (lhs_is_bits) {
         const auto* a = reinterpret_cast<const CppBitsObject*>(lhs);
         op.nbits = a->nbits;
         op.nwords = a->nwords;
-        op.a_ptr = get_val_ptr(a);
+        op.a_ptr = get_val_words(a, op.a_buf[0]);
         if (!extract_pylong_to_words(rhs, a->nbits, /*allow_signed=*/false,
                                      /*trunc_int=*/false, op.b_buf, a->nwords)) {
             return false;
@@ -417,7 +415,7 @@ bool unpack_binop(PyObject* lhs, PyObject* rhs, BinOpOperands& op, const char* o
         const auto* b = reinterpret_cast<const CppBitsObject*>(rhs);
         op.nbits = b->nbits;
         op.nwords = b->nwords;
-        op.b_ptr = get_val_ptr(b);
+        op.b_ptr = get_val_words(b, op.b_buf[0]);
         if (!extract_pylong_to_words(lhs, b->nbits, /*allow_signed=*/false,
                                      /*trunc_int=*/false, op.a_buf, b->nwords)) {
             return false;
@@ -491,12 +489,12 @@ PyObject* CppBits_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
                 return nullptr;
             }
             if (nwords == 1) {
-                self->val = rhs->val;
+                self->val = bits_read_u64(rhs);
             } else {
                 std::memcpy(self->big_val, rhs->big_val, nwords * sizeof(uint64_t));
             }
         } else {
-            uint64_t* dst = get_val_ptr_mut(self);
+            uint64_t* dst = (nwords == 1) ? &self->val : self->big_val;
             if (!extract_pylong_to_words(py_v, nbits, /*allow_signed=*/true,
                                          trunc_int != 0, dst, nwords)) {
                 Py_DECREF(self);
@@ -509,8 +507,12 @@ PyObject* CppBits_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
 }
 
 void CppBits_dealloc(CppBitsObject* self) {
-    if (self->big_val != nullptr) {
+    if (self->nwords > 1 && self->big_val != nullptr) {
         delete[] self->big_val;
+        self->big_val = nullptr;
+        self->big_next = nullptr;
+    } else if (self->big_val != nullptr) {
+        // Detached arena pointer (never heap-owned by CppBitsObject)
         self->big_val = nullptr;
         self->big_next = nullptr;
     }
@@ -538,15 +540,16 @@ PyObject* CppBits_uint(CppBitsObject* self, PyObject*) {
 PyObject* CppBits_int_method(CppBitsObject* self, PyObject*) {
     uint32_t nbits = self->nbits;
     if (self->nwords == 1) {
+        uint64_t sv = bits_read_u64(self);
         uint64_t sign_bit = uint64_t(1) << (nbits - 1);
-        if (self->val & sign_bit) {
+        if (sv & sign_bit) {
             if (nbits == 64) {
-                return PyLong_FromLongLong(static_cast<long long>(self->val));
+                return PyLong_FromLongLong(static_cast<long long>(sv));
             }
-            int64_t sval = static_cast<int64_t>(self->val | ~bit_mask64(nbits));
+            int64_t sval = static_cast<int64_t>(sv | ~bit_mask64(nbits));
             return PyLong_FromLongLong(sval);
         }
-        return PyLong_FromUnsignedLongLong(self->val);
+        return PyLong_FromUnsignedLongLong(sv);
     }
     // Wide signed check: MSB at bit (nbits - 1)
     uint32_t msb_word = (nbits - 1) >> 6;
@@ -582,6 +585,7 @@ PyObject* CppBits_deepcopy(CppBitsObject* self, PyObject*) {
 
 PyObject* CppBits_flip(CppBitsObject* self, PyObject*) {
     bits_flip(self);
+    ++g_py_write_epoch;
     Py_RETURN_NONE;
 }
 
@@ -590,7 +594,8 @@ std::string format_hex_digits(const CppBitsObject* self) {
     size_t hex_len = ((self->nbits - 1) / 4) + 1;
     std::string out(hex_len, '0');
     static const char HEX[] = "0123456789abcdef";
-    const uint64_t* w = get_val_ptr(self);
+    uint64_t scratch = 0;
+    const uint64_t* w = get_val_words(self, scratch);
     for (size_t i = 0; i < hex_len; ++i) {
         uint32_t bit_pos = static_cast<uint32_t>(i * 4);
         uint32_t widx = bit_pos >> 6;
@@ -603,7 +608,8 @@ std::string format_hex_digits(const CppBitsObject* self) {
 
 std::string format_bin_digits(const CppBitsObject* self) {
     std::string out(self->nbits, '0');
-    const uint64_t* w = get_val_ptr(self);
+    uint64_t scratch = 0;
+    const uint64_t* w = get_val_words(self, scratch);
     for (uint32_t i = 0; i < self->nbits; ++i) {
         uint32_t widx = i >> 6;
         uint32_t boff = i & 63U;
@@ -617,7 +623,8 @@ std::string format_bin_digits(const CppBitsObject* self) {
 std::string format_oct_digits(const CppBitsObject* self) {
     size_t oct_len = ((self->nbits - 1) / 3) + 1;
     std::string out(oct_len, '0');
-    const uint64_t* w = get_val_ptr(self);
+    uint64_t scratch = 0;
+    const uint64_t* w = get_val_words(self, scratch);
     for (size_t i = 0; i < oct_len; ++i) {
         uint32_t bit_pos = static_cast<uint32_t>(i * 3);
         uint32_t widx = bit_pos >> 6;
@@ -659,7 +666,7 @@ PyObject* CppBits_hex(CppBitsObject* self, PyObject*) {
 
 PyObject* CppBits_to_vcd_str(CppBitsObject* self, PyObject*) {
     if (self->nbits == 1) {
-        const char* s = (self->val & 1ULL) ? "1" : "0";
+        const char* s = (bits_read_u64(self) & 1ULL) ? "1" : "0";
         return PyUnicode_FromStringAndSize(s, 1);
     }
     std::string res = "b" + format_bin_digits(self) + " ";
@@ -692,7 +699,7 @@ PyObject* CppBits_add(PyObject* lhs, PyObject* rhs) {
             return nullptr;
         }
         if (a->nwords == 1) {
-            return reinterpret_cast<PyObject*>(CppBits_NewU64(a->nbits, a->val + b->val));
+            return reinterpret_cast<PyObject*>(CppBits_NewU64(a->nbits, bits_read_u64(a) + bits_read_u64(b)));
         }
         auto* res = CppBits_NewBig(a->nbits);
         if (!res) return nullptr;
@@ -721,7 +728,7 @@ PyObject* CppBits_sub(PyObject* lhs, PyObject* rhs) {
             return nullptr;
         }
         if (a->nwords == 1) {
-            return reinterpret_cast<PyObject*>(CppBits_NewU64(a->nbits, a->val - b->val));
+            return reinterpret_cast<PyObject*>(CppBits_NewU64(a->nbits, bits_read_u64(a) - bits_read_u64(b)));
         }
         auto* res = CppBits_NewBig(a->nbits);
         if (!res) return nullptr;
@@ -815,7 +822,7 @@ PyObject* CppBits_and(PyObject* lhs, PyObject* rhs) {
             return nullptr;
         }
         if (a->nwords == 1) {
-            return reinterpret_cast<PyObject*>(CppBits_NewU64(a->nbits, a->val & b->val));
+            return reinterpret_cast<PyObject*>(CppBits_NewU64(a->nbits, bits_read_u64(a) & bits_read_u64(b)));
         }
         auto* res = CppBits_NewBig(a->nbits);
         if (!res) return nullptr;
@@ -844,7 +851,7 @@ PyObject* CppBits_or(PyObject* lhs, PyObject* rhs) {
             return nullptr;
         }
         if (a->nwords == 1) {
-            return reinterpret_cast<PyObject*>(CppBits_NewU64(a->nbits, a->val | b->val));
+            return reinterpret_cast<PyObject*>(CppBits_NewU64(a->nbits, bits_read_u64(a) | bits_read_u64(b)));
         }
         auto* res = CppBits_NewBig(a->nbits);
         if (!res) return nullptr;
@@ -873,7 +880,7 @@ PyObject* CppBits_xor(PyObject* lhs, PyObject* rhs) {
             return nullptr;
         }
         if (a->nwords == 1) {
-            return reinterpret_cast<PyObject*>(CppBits_NewU64(a->nbits, a->val ^ b->val));
+            return reinterpret_cast<PyObject*>(CppBits_NewU64(a->nbits, bits_read_u64(a) ^ bits_read_u64(b)));
         }
         auto* res = CppBits_NewBig(a->nbits);
         if (!res) return nullptr;
@@ -894,7 +901,7 @@ PyObject* CppBits_xor(PyObject* lhs, PyObject* rhs) {
 PyObject* CppBits_invert(CppBitsObject* self) {
     if (self->nwords == 1) {
         return reinterpret_cast<PyObject*>(
-            CppBits_NewU64(self->nbits, (~self->val) & bit_mask64(self->nbits)));
+            CppBits_NewU64(self->nbits, (~bits_read_u64(self)) & bit_mask64(self->nbits)));
     }
     auto* res = CppBits_NewBig(self->nbits);
     if (!res) return nullptr;
@@ -941,7 +948,7 @@ PyObject* CppBits_rshift(PyObject* lhs, PyObject* rhs) {
 
 int CppBits_bool(CppBitsObject* self) {
     if (self->nwords == 1) {
-        return self->val != 0 ? 1 : 0;
+        return bits_read_u64(self) != 0 ? 1 : 0;
     }
     for (uint32_t i = 0; i < self->nwords; ++i) {
         if (self->big_val[i] != 0) return 1;
@@ -959,20 +966,36 @@ PyObject* CppBits_index(CppBitsObject* self) {
 
 PyObject* CppBits_ilshift(PyObject* self_obj, PyObject* v) {
     auto* self = reinterpret_cast<CppBitsObject*>(self_obj);
-    uint64_t* dst = get_next_ptr_mut(self);
-    if (!assign_rhs_to_words(v, self->nbits, self->nwords, dst, "<<=")) {
-        return nullptr;
+    if (self->nwords == 1) {
+        uint64_t tmp = 0;
+        if (!assign_rhs_to_words(v, self->nbits, 1, &tmp, "<<=")) {
+            return nullptr;
+        }
+        bits_write_next_u64(self, tmp);
+    } else {
+        if (!assign_rhs_to_words(v, self->nbits, self->nwords, self->big_next, "<<=")) {
+            return nullptr;
+        }
     }
+    ++g_py_write_epoch;
     Py_INCREF(self_obj);
     return self_obj;
 }
 
 PyObject* CppBits_imatmul(PyObject* self_obj, PyObject* v) {
     auto* self = reinterpret_cast<CppBitsObject*>(self_obj);
-    uint64_t* dst = get_val_ptr_mut(self);
-    if (!assign_rhs_to_words(v, self->nbits, self->nwords, dst, "@=")) {
-        return nullptr;
+    if (self->nwords == 1) {
+        uint64_t tmp = 0;
+        if (!assign_rhs_to_words(v, self->nbits, 1, &tmp, "@=")) {
+            return nullptr;
+        }
+        bits_write_u64(self, tmp);
+    } else {
+        if (!assign_rhs_to_words(v, self->nbits, self->nwords, self->big_val, "@=")) {
+            return nullptr;
+        }
     }
+    ++g_py_write_epoch;
     Py_INCREF(self_obj);
     return self_obj;
 }
@@ -994,7 +1017,9 @@ PyObject* CppBits_richcompare(PyObject* lhs, PyObject* rhs, int op) {
         }
         int cmp;
         if (a->nwords == 1) {
-            cmp = (a->val < b->val) ? -1 : (a->val > b->val ? 1 : 0);
+            uint64_t av = bits_read_u64(a);
+            uint64_t bv = bits_read_u64(b);
+            cmp = (av < bv) ? -1 : (av > bv ? 1 : 0);
         } else {
             cmp = compare_words(a->big_val, b->big_val, a->nwords);
         }
@@ -1034,7 +1059,8 @@ PyObject* CppBits_richcompare(PyObject* lhs, PyObject* rhs, int op) {
 
     int cmp;
     if (a->nwords == 1) {
-        cmp = (a->val < rhs_buf[0]) ? -1 : (a->val > rhs_buf[0] ? 1 : 0);
+        uint64_t av = bits_read_u64(a);
+        cmp = (av < rhs_buf[0]) ? -1 : (av > rhs_buf[0] ? 1 : 0);
     } else {
         cmp = compare_words(a->big_val, rhs_buf, a->nwords);
     }
@@ -1151,6 +1177,7 @@ int CppBits_ass_subscript(CppBitsObject* self, PyObject* key, PyObject* v) {
                 return -1;
             }
             bits_copy_slice(self, start, rhs, 0, width);
+            ++g_py_write_epoch;
             return 0;
         }
 
@@ -1175,6 +1202,7 @@ int CppBits_ass_subscript(CppBitsObject* self, PyObject* key, PyObject* v) {
                 rem -= chunk;
             }
         }
+        ++g_py_write_epoch;
         return 0;
     }
 
@@ -1197,7 +1225,7 @@ int CppBits_ass_subscript(CppBitsObject* self, PyObject* key, PyObject* v) {
                 "Cannot fit a Bits%u object into the 1-bit slice", rhs->nbits);
             return -1;
         }
-        bit_val = rhs->val & 1ULL;
+        bit_val = bits_read_u64(rhs) & 1ULL;
     } else {
         PyObject* vl = PyNumber_Long(v);
         if (!vl) return -1;
@@ -1212,6 +1240,7 @@ int CppBits_ass_subscript(CppBitsObject* self, PyObject* key, PyObject* v) {
     }
 
     bits_set_slice_u64(self, static_cast<uint32_t>(i), static_cast<uint32_t>(i + 1), bit_val);
+    ++g_py_write_epoch;
     return 0;
 }
 
@@ -1377,7 +1406,7 @@ CppBitsObject* CppBits_NewBig(uint32_t nbits) {
 
 CppBitsObject* CppBits_Clone(const CppBitsObject* src) {
     if (src->nwords == 1) {
-        return CppBits_NewU64(src->nbits, src->val);
+        return CppBits_NewU64(src->nbits, bits_read_u64(src));
     }
     auto* dst = CppBits_NewBig(src->nbits);
     if (!dst) return nullptr;
@@ -1392,7 +1421,8 @@ bool cpp_bits_from_pylong_checked(PyObject* py_int, uint32_t nbits, bool allow_s
 }
 
 PyObject* cpp_bits_to_pylong_uint(const CppBitsObject* b) {
-    return words_to_pylong(get_val_ptr(b), b->nwords);
+    uint64_t scratch = 0;
+    return words_to_pylong(get_val_words(b, scratch), b->nwords);
 }
 
 // =========================================================================
@@ -1416,7 +1446,8 @@ PyObject* cpp_concat(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
         uint64_t acc = 0;
         for (Py_ssize_t i = 0; i < nargs; ++i) {
             const auto* b = reinterpret_cast<const CppBitsObject*>(args[i]);
-            acc = (b->nbits == 64) ? b->val : ((acc << b->nbits) | b->val);
+            uint64_t bv = bits_read_u64(b);
+            acc = (b->nbits == 64) ? bv : ((acc << b->nbits) | bv);
         }
         return reinterpret_cast<PyObject*>(CppBits_NewU64(total_bits, acc));
     }
@@ -1502,7 +1533,8 @@ PyObject* cpp_trunc(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
     if (dst->nwords == 1) {
         dst->val = bits_read_u64(src) & bit_mask64(dst_nbits);
     } else {
-        const uint64_t* sw = get_val_ptr(src);
+        uint64_t scratch = 0;
+        const uint64_t* sw = get_val_words(src, scratch);
         uint32_t copy_words = std::min(dst->nwords, src->nwords);
         std::memcpy(dst->big_val, sw, copy_words * sizeof(uint64_t));
         dst->big_val[dst->nwords - 1] &= top_word_mask(dst_nbits);
@@ -1530,9 +1562,9 @@ PyObject* cpp_zext(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
     auto* dst = alloc_bits_of_type(dst_type, dst_nbits);
     if (!dst) return nullptr;
     if (dst->nwords == 1) {
-        dst->val = src->val;
+        dst->val = bits_read_u64(src);
     } else if (src->nwords == 1) {
-        dst->big_val[0] = src->val;
+        dst->big_val[0] = bits_read_u64(src);
     } else {
         std::memcpy(dst->big_val, src->big_val, src->nwords * sizeof(uint64_t));
     }
@@ -1560,12 +1592,13 @@ PyObject* cpp_sext(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
     if (!dst) return nullptr;
 
     if (dst->nwords == 1) {
-        dst->val = sext_u64(src->val, src->nbits, dst_nbits);
+        dst->val = sext_u64(bits_read_u64(src), src->nbits, dst_nbits);
         return reinterpret_cast<PyObject*>(dst);
     }
 
     // Wide destination
-    const uint64_t* sw = get_val_ptr(src);
+    uint64_t scratch = 0;
+    const uint64_t* sw = get_val_words(src, scratch);
     std::memcpy(dst->big_val, sw, src->nwords * sizeof(uint64_t));
     uint32_t msb_w = (src->nbits - 1) >> 6;
     uint32_t msb_b = (src->nbits - 1) & 63U;
@@ -1589,7 +1622,7 @@ PyObject* cpp_reduce_and(PyObject*, PyObject* arg) {
     }
     const auto* b = reinterpret_cast<const CppBitsObject*>(arg);
     if (b->nwords == 1) {
-        return reinterpret_cast<PyObject*>(CppBits_NewU64(1, reduce_and_u64(b->val, b->nbits)));
+        return reinterpret_cast<PyObject*>(CppBits_NewU64(1, reduce_and_u64(bits_read_u64(b), b->nbits)));
     }
     for (uint32_t i = 0; i + 1 < b->nwords; ++i) {
         if (b->big_val[i] != ~uint64_t(0)) {
@@ -1604,7 +1637,7 @@ PyObject* cpp_reduce_or(PyObject*, PyObject* arg) {
     if (PyObject_TypeCheck(arg, &CppBitsType)) {
         const auto* b = reinterpret_cast<const CppBitsObject*>(arg);
         if (b->nwords == 1) {
-            return reinterpret_cast<PyObject*>(CppBits_NewU64(1, b->val != 0 ? 1ULL : 0ULL));
+            return reinterpret_cast<PyObject*>(CppBits_NewU64(1, bits_read_u64(b) != 0 ? 1ULL : 0ULL));
         }
         for (uint32_t i = 0; i < b->nwords; ++i) {
             if (b->big_val[i] != 0) {
@@ -1625,7 +1658,7 @@ PyObject* cpp_reduce_xor(PyObject*, PyObject* arg) {
     }
     const auto* b = reinterpret_cast<const CppBitsObject*>(arg);
     if (b->nwords == 1) {
-        return reinterpret_cast<PyObject*>(CppBits_NewU64(1, reduce_xor_u64(b->val, b->nbits)));
+        return reinterpret_cast<PyObject*>(CppBits_NewU64(1, reduce_xor_u64(bits_read_u64(b), b->nbits)));
     }
     uint64_t x = 0;
     for (uint32_t i = 0; i < b->nwords; ++i) x ^= b->big_val[i];

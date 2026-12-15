@@ -4,6 +4,8 @@ CppSchedulePass.py
 ========================================================================
 C++-accelerated DAG net generation and Kosaraju SCC scheduling pass.
 """
+import re
+
 from pymtl3.datatypes import Bits, is_bitstruct_class
 from pymtl3.datatypes._cpp_ext import load_cpp_ext
 from pymtl3.dsl.Connectable import Const
@@ -79,6 +81,15 @@ class CppGenDAGPass(GenDAGPass):
     top._dag.final_upblks = top.get_all_update_blocks() | top._dag.genblks
 
 
+_NAT_RE = re.compile(r"(\d+)")
+
+
+def _natural_key(text: str):
+  """Split digits into ints so 'elems[2]' sorts before 'elems[10]'."""
+  parts = _NAT_RE.split(text)
+  return tuple(int(p) if p.isdigit() else p for p in parts)
+
+
 class CppSchedulePass(BasePass):
   """Uses C++ Kosaraju SCC + topological sort + intra-SCC BFS to build
   a structured schedule consumed by CppPrepareSimPass."""
@@ -101,12 +112,17 @@ class CppSchedulePass(BasePass):
 
     def _blk_sort_key(blk):
       if blk in getattr(top._dag, "cpp_net_specs", {}):
-        return (1, getattr(blk, "__name__", ""))
+        return (1, "", (), _natural_key(getattr(blk, "__name__", "")))
       try:
         host = repr(top.get_update_block_host_component(blk))
       except Exception:
         host = ""
-      return (0, host, getattr(blk, "__name__", ""))
+      # Group blocks with identical Python code objects consecutively in
+      # natural array index order (elems[0], elems[1], ..., elems[999])
+      # to maximize Template-Guided Loop Rolling and affine arena locality.
+      code = getattr(blk, "__code__", None)
+      code_key = (code.co_filename, code.co_firstlineno, code.co_name) if code else ("", 0, getattr(blk, "__name__", ""))
+      return (0, getattr(blk, "__name__", ""), code_key, _natural_key(host))
 
     nodes = sorted(V_set, key=_blk_sort_key)
     node_to_id = {v: i for i, v in enumerate(nodes)}
@@ -210,7 +226,9 @@ class CppSchedulePass(BasePass):
         host = repr(top.get_update_block_host_component(blk))
       except Exception:
         host = ""
-      return (host, getattr(blk, "__name__", ""))
+      code = getattr(blk, "__code__", None)
+      code_key = (code.co_filename, code.co_firstlineno, code.co_name) if code else ("", 0, getattr(blk, "__name__", ""))
+      return (getattr(blk, "__name__", ""), code_key, _natural_key(host))
     top._sched.schedule_ff = sorted(top.get_all_update_ff(), key=_ff_key)
 
   def schedule_posedge_flip(self, top):

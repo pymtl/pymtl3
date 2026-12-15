@@ -566,11 +566,13 @@ class _BehavioralToChisel(bir.BehavioralRTLIRNodeVisitor):
 
   def _emit_static_int_expr(self, node) -> str:
     if isinstance(node, bir.Number):
-      return str(int(node.value))
+      v = int(node.value)
+      return f"{v}L" if abs(v) > 0x7fffffff else str(v)
     if isinstance(node, bir.LoopVar):
       return _esc(node.name)
     if isinstance(node, bir.FreeVar) and isinstance(node.obj, int):
-      return str(int(node.obj))
+      v = int(node.obj)
+      return f"{v}L" if abs(v) > 0x7fffffff else str(v)
     if isinstance(node, bir.UnaryOp):
       opd = self._emit_static_int_expr(node.operand)
       if isinstance(node.op, bir.USub):

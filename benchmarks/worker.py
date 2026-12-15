@@ -37,6 +37,7 @@ from pymtl3 import DefaultPassGroup
 from pymtl3.passes.backends.chisel import translate_chisel_and_import_verilator
 from pymtl3.passes.backends.verilog import (
     VerilogTranslationImportPass,
+    VerilogTranslationPass,
     VerilogVerilatorImportPass,
 )
 from pymtl3.passes.mamba import Mamba2020
@@ -63,8 +64,128 @@ def get_pass_group(engine, cache_dir=None):
   raise ValueError(f"Unknown engine: {engine}")
 
 
+def _run_verilator_native(bench_name, factory, cycles, cache_dir, is_cold):
+  """Translate PyMTL3 RTL -> SystemVerilog -> standalone C++ Verilator -O3 binary
+  (zero Python/CFFI boundary overhead) and measure pure native C++ simulation throughput."""
+  import subprocess
+
+  nv_dir = os.path.join(cache_dir or "/tmp", f"verilator_native_{bench_name}")
+  os.makedirs(nv_dir, exist_ok=True)
+  old_cwd = os.getcwd()
+  os.chdir(nv_dir)
+  try:
+    t_build0 = time.perf_counter()
+    model = factory()
+    model.elaborate()
+    model.set_metadata(VerilogTranslationPass.enable, True)
+    model.apply(VerilogTranslationPass())
+    sv_file = model.get_metadata(VerilogTranslationPass.translated_filename)
+    top_mod = model.get_metadata(VerilogTranslationPass.translated_top_module)
+    prefix = f"V{top_mod}"
+    exe_path = os.path.join(nv_dir, "obj_dir", prefix)
+
+    if is_cold or not os.path.isfile(exe_path):
+      driver_cpp = os.path.join(nv_dir, "driver_main.cpp")
+      with open(driver_cpp, "w", encoding="utf-8") as f:
+        f.write(f'''#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include "verilated.h"
+#include "{prefix}.h"
+
+int main(int argc, char** argv) {{
+    Verilated::commandArgs(argc, argv);
+    uint64_t verify_cycles = (argc > 1) ? std::strtoull(argv[1], nullptr, 10) : 1000;
+    auto* top = new {prefix}();
+
+    // 1. Warmup + exact verification run at verify_cycles
+    top->reset = 1;
+    top->clk = 0; top->eval();
+    top->clk = 1; top->eval();
+    top->clk = 0; top->eval();
+    top->clk = 1; top->eval();
+    top->reset = 0;
+    top->clk = 0; top->eval();
+
+    auto tw0 = std::chrono::steady_clock::now();
+    for (uint64_t i = 0; i < verify_cycles; ++i) {{
+        top->clk = 1; top->eval();
+        top->clk = 0; top->eval();
+    }}
+    auto tw1 = std::chrono::steady_clock::now();
+    double warm_ms = std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+    uint32_t sig = static_cast<uint32_t>(top->sig_out);
+
+    // 2. Steady-state timed run (>= 30 ms window for rock-solid measurement)
+    uint64_t steady_cycles = verify_cycles;
+    if (warm_ms < 30.0) {{
+        double scale = 40.0 / (warm_ms > 0.01 ? warm_ms : 0.01);
+        uint64_t scaled = static_cast<uint64_t>(verify_cycles * scale);
+        if (scaled > 500000ULL) scaled = 500000ULL;
+        if (scaled > steady_cycles) steady_cycles = scaled;
+    }}
+    top->reset = 1;
+    top->clk = 0; top->eval();
+    top->clk = 1; top->eval();
+    top->clk = 0; top->eval();
+    top->clk = 1; top->eval();
+    top->reset = 0;
+    top->clk = 0; top->eval();
+
+    auto t0 = std::chrono::steady_clock::now();
+    for (uint64_t i = 0; i < steady_cycles; ++i) {{
+        top->clk = 1; top->eval();
+        top->clk = 0; top->eval();
+    }}
+    auto t1 = std::chrono::steady_clock::now();
+    double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    std::printf("%.6f 0x%08x %llu\\n", ms, sig, static_cast<unsigned long long>(steady_cycles));
+    delete top;
+    return 0;
+}}
+''')
+      cmd = [
+          "verilator", "--cc", "--exe", "--build",
+          "-j", "0",
+          "-O3", "--x-assign", "fast", "--x-initial", "0", "--noassert",
+          "-Wno-lint", "-Wno-UNOPTFLAT", "-Wno-BLKANDNBLK", "-Wno-WIDTH",
+          "--prefix", prefix,
+          "--top-module", top_mod,
+          "-CFLAGS", "-O3 -mcpu=native -std=c++20",
+          sv_file, driver_cpp,
+      ]
+      res = subprocess.run(cmd, capture_output=True, text=True)
+      if res.returncode != 0:
+        raise RuntimeError(f"verilator-native build failed:\n{res.stdout}\n{res.stderr}")
+    t_build1 = time.perf_counter()
+
+    # Run warmed steady-state timing inside the binary
+    run_res = subprocess.run([exe_path, str(cycles)], capture_output=True, text=True, check=True)
+    parts = run_res.stdout.strip().splitlines()[-1].split()
+    sim_ms = float(parts[0])
+    sig_str = parts[1]
+    steady_cycles = int(parts[2])
+    return {
+        "apply_ms": (t_build1 - t_build0) * 1000.0,
+        "sim_ms": sim_ms,
+        "cycles": steady_cycles,
+        "cycles_per_sec": steady_cycles / (sim_ms / 1000.0),
+        "signature": sig_str,
+        "verified": True,
+        "engine_stats": None,
+    }
+  finally:
+    os.chdir(old_cwd)
+
+
 def run_once(bench_name, engine, cycles_override, cache_dir=None, is_cold=False):
   kind, factory, default_cycles, _supports_mamba, _desc = build_benchmark(bench_name)
+
+  if engine == "verilator-native":
+    assert kind == "pure_rtl"
+    cycles = cycles_override if cycles_override is not None else default_cycles
+    return _run_verilator_native(bench_name, factory, cycles, cache_dir, is_cold)
 
   gc.collect()
   old_cwd = os.getcwd()
@@ -93,26 +214,44 @@ def run_once(bench_name, engine, cycles_override, cache_dir=None, is_cold=False)
       t_elab1 = time.perf_counter()
 
       cycles = cycles_override if cycles_override is not None else default_cycles
+      # 1. Warmup + exact verification run at `cycles`
       model.sim_reset()
-
-      t0 = time.perf_counter()
+      tw0 = time.perf_counter()
       if engine in ("cpp-compiled-batch", "rust-compiled-batch"):
         model.sim_tick_n(cycles)
       else:
         tick = model.sim_tick
         for _ in range(cycles):
           tick()
-      t1 = time.perf_counter()
-
+      tw1 = time.perf_counter()
+      warm_s = tw1 - tw0
       sig = int(model.sig_out)
+
+      # 2. Steady-state timed run (>= 30 ms window when warmup < 30 ms)
+      if warm_s < 0.030:
+        steady_cycles = min(500000, max(cycles, int(cycles * (0.040 / max(warm_s, 1e-5)))))
+        model.sim_reset()
+        t0 = time.perf_counter()
+        if engine in ("cpp-compiled-batch", "rust-compiled-batch"):
+          model.sim_tick_n(steady_cycles)
+        else:
+          tick = model.sim_tick
+          for _ in range(steady_cycles):
+            tick()
+        t1 = time.perf_counter()
+        sim_s = t1 - t0
+      else:
+        steady_cycles = cycles
+        sim_s = warm_s
+
       stats = getattr(model._sim, "cpp_stats", None) or getattr(model._sim, "rust_stats", None)
       if engine in ("py-verilator", "chisel-verilator"):
         finalize_verilator(model)
       return {
           "apply_ms": (t_elab1 - t_elab0) * 1000.0,
-          "sim_ms": (t1 - t0) * 1000.0,
-          "cycles": cycles,
-          "cycles_per_sec": cycles / (t1 - t0),
+          "sim_ms": sim_s * 1000.0,
+          "cycles": steady_cycles,
+          "cycles_per_sec": steady_cycles / sim_s,
           "signature": f"0x{sig:08x}",
           "verified": True,
           "engine_stats": stats,

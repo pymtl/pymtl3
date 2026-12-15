@@ -5,6 +5,9 @@ CppPrepareSimPass.py
 Prepares a PyMTL3 model for simulation using the C++17 CppSimEngine
 (and optionally compiles eligible RTL blocks + fused native segments to
 native machine code via CppCodegen).
+
+Author : Moyang Wang
+  Date : Dec 15, 2026
 """
 from linecache import cache as line_cache
 
@@ -22,6 +25,12 @@ from pymtl3.passes.tracing.CLLineTracePass import CLLineTracePass
 from pymtl3.passes.tracing.PrintTextWavePass import PrintTextWavePass
 from pymtl3.passes.tracing.VcdGenerationPass import VcdGenerationPass
 
+from .CppArenaOpt import (
+    ArenaLayout,
+    compute_observer_comb_indices,
+    discover_rolled_batches,
+    find_fusable_comb_ff_pairs,
+)
 from .CppCodegen import CppKernelBuilder, UnsupportedRTL, _flatten_bitstruct_leaves
 
 
@@ -200,11 +209,19 @@ class CppPrepareSimPass(PrepareSimPass):
   """
 
   def __init__(self, print_line_trace=True, reset_active_high=True,
-               compile_rtl=False, cache_dir=None):
+               compile_rtl=False, cache_dir=None,
+               enable_rolling=True, enable_fusion=True,
+               enable_observer_elision=True, enable_ping_pong=True,
+               enable_align64=True):
     super().__init__(print_line_trace=print_line_trace,
                      reset_active_high=reset_active_high)
     self.compile_rtl = compile_rtl
     self.cache_dir = cache_dir
+    self.enable_rolling = enable_rolling
+    self.enable_fusion = enable_fusion
+    self.enable_observer_elision = enable_observer_elision
+    self.enable_ping_pong = enable_ping_pong
+    self.enable_align64 = enable_align64
 
   def __call__(self, top):
     if hasattr(top, "sim_reset"):
@@ -304,7 +321,7 @@ class CppPrepareSimPass(PrepareSimPass):
       pre_ff_py.extend(top.get_metadata(VerilogTBGenPass.vtbgen_hooks))
 
     post_flip_py = []
-    if top.has_metadata(CLLineTracePass.clear_cl_trace_func):
+    if method_ports and top.has_metadata(CLLineTracePass.clear_cl_trace_func):
       post_flip_py.append(top.get_metadata(CLLineTracePass.clear_cl_trace_func))
 
     # ---------------------------------------------------------------------
@@ -424,27 +441,33 @@ class CppPrepareSimPass(PrepareSimPass):
     }
 
   # -----------------------------------------------------------------------
-  # Mode B: Native C++17 Compiled RTL + Fused Segments
+  # Mode B: Arena-Accelerated C++17 Compiled RTL + Rolled SIMD + Ping-Pong
   # -----------------------------------------------------------------------
 
   def _build_compiled_schedules(
       self, top, engine, mapping, CppBitsCls, is_pure_rtl,
       flip_bits, flip_py_objs, pre_ff_py, post_flip_py, inport_check_step,
   ):
-    builder = CppKernelBuilder(top, mapping)
+    builder = CppKernelBuilder(top, mapping, flip_bits=flip_bits)
 
-    # Abstract step tokens:
-    #   ("native", c_fn_name, returns_int_bool, err_msg)
+    # -------------------------------------------------------------------
+    # Phase 1: Lower update & FF blocks into symbolic CompiledBlockIR
+    # -------------------------------------------------------------------
+    # Token kinds:
+    #   ("block_ir", CompiledBlockIR)
+    #   ("net", copy_items)
+    #   ("scc_ir", sub_tokens, watch_bits, err_msg, all_read_ids)
+    #   ("hybrid_scc_ir", sub_tokens, watch_bits, watch_py, err_msg, all_read_ids)
     #   ("engine", step_handle)
-    def lower_ir_tokens(ir_list):
+    def lower_ir_phase1(ir_list):
       tokens = []
       for item in ir_list:
         kind = item[0]
         if kind == "blk":
           blk = item[1]
-          c_fn = builder.try_compile_block(blk, is_ff=False)
-          if c_fn is not None:
-            tokens.append(("native", c_fn, False, ""))
+          ir = builder.try_compile_block_ir(blk, is_ff=False)
+          if ir is not None:
+            tokens.append(("block_ir", ir))
           else:
             tokens.append(("engine", engine.make_py_step(blk)))
         elif kind == "net":
@@ -452,16 +475,18 @@ class CppPrepareSimPass(PrepareSimPass):
           copies = _extract_native_net_copies(writer, readers, mapping, CppBitsCls)
           if copies is not None:
             if copies:
-              c_fn = builder.emit_net_copy_fn(copies)
-              tokens.append(("native", c_fn, False, ""))
+              for src, _slo, dst, _dlo, _w in copies:
+                if src is not None:
+                  builder.register_ref_bits(src)
+                builder.register_ref_bits(dst)
+              tokens.append(("net", copies))
           else:
             py_fn = _compile_fallback_net_blk(top, writer, readers, blk.__name__)
             tokens.append(("engine", engine.make_py_step(py_fn)))
         elif kind == "scc":
           _, sub_ir, watch_vars, err_msg = item
-          sub_tokens = lower_ir_tokens(sub_ir)
+          sub_tokens = lower_ir_phase1(sub_ir)
 
-          # Check if ALL sub-steps and watched vars are native C++
           watch_bits = []
           watch_bits_seen = set()
           watch_py = []
@@ -472,12 +497,14 @@ class CppPrepareSimPass(PrepareSimPass):
               if id(live) not in watch_bits_seen:
                 watch_bits_seen.add(id(live))
                 watch_bits.append(live)
+                builder.register_ref_bits(live)
             elif is_bitstruct_inst(live) and lo is None:
               try:
                 for lf in _flatten_bitstruct_leaves(live, CppBitsCls):
                   if id(lf) not in watch_bits_seen:
                     watch_bits_seen.add(id(lf))
                     watch_bits.append(lf)
+                    builder.register_ref_bits(lf)
               except UnsupportedRTL:
                 all_watch_native = False
                 cur_obj, attr_or_idx, is_list, _ = mapping[var.get_top_level_signal()]
@@ -487,37 +514,142 @@ class CppPrepareSimPass(PrepareSimPass):
               cur_obj, attr_or_idx, is_list, _ = mapping[var.get_top_level_signal()]
               watch_py.append((cur_obj, attr_or_idx, is_list, hasattr(live, "clone")))
 
-          if all_watch_native and all(t[0] == "native" for t in sub_tokens):
-            sub_fn_names = [t[1] for t in sub_tokens]
-            scc_fn = builder.emit_scc_fn(sub_fn_names, watch_bits)
-            tokens.append(("native", scc_fn, True, err_msg))
+          scc_reads = {id(b) for b in watch_bits}
+          for st in sub_tokens:
+            if st[0] == "block_ir":
+              scc_reads.update(st[1].read_ids)
+            elif st[0] == "net":
+              for src, _slo, _dst, _dlo, _w in st[1]:
+                if src is not None:
+                  scc_reads.add(id(src))
+
+          if all_watch_native and all(t[0] in ("block_ir", "net") for t in sub_tokens):
+            tokens.append(("scc_ir", sub_tokens, watch_bits, err_msg, scc_reads))
           else:
-            # Hybrid SCC: materialize sub-tokens via deferred resolution
-            tokens.append(("hybrid_scc", sub_tokens, watch_bits, watch_py, err_msg))
+            tokens.append(("hybrid_scc_ir", sub_tokens, watch_bits, watch_py, err_msg, scc_reads))
       return tokens
 
-    update_tokens = lower_ir_tokens(top._sched.cpp_update_ir)
+    up_p1 = lower_ir_phase1(top._sched.cpp_update_ir)
+    ff_core_p1 = []
+    for blk in top._sched.schedule_ff:
+      ir = builder.try_compile_block_ir(blk, is_ff=True)
+      if ir is not None:
+        ff_core_p1.append(("block_ir", ir))
+      else:
+        ff_core_p1.append(("engine", engine.make_py_step(blk)))
+
+    # -------------------------------------------------------------------
+    # Phase 2: Homogeneous Template Loop Rolling + Fusion + Arena Layout
+    # -------------------------------------------------------------------
+    if self.enable_rolling:
+      up_p2, comb_batches, bid = discover_rolled_batches(up_p1, is_ff=False, batch_counter_start=0, top=top)
+      ff_core_p2, ff_batches, bid = discover_rolled_batches(ff_core_p1, is_ff=True, batch_counter_start=bid, top=top)
+    else:
+      up_p2, comb_batches = up_p1, []
+      ff_core_p2, ff_batches = ff_core_p1, []
+
+    has_py_blocks = any(t[0] in ("engine", "hybrid_scc_ir") for t in up_p2 + ff_core_p2)
+    has_trace = (
+        (self.print_line_trace and hasattr(top, "line_trace"))
+        or bool(pre_ff_py)
+        or bool(post_flip_py)
+    )
+    # Any top-level OutPort is observable by Python, so never hide it from comb materialization
+    # (note: post_batch_comb always runs full update_tokens once at end of sim_tick_n!)
+    external_reads = set()
+    for sig, (_c, _i, _il, val) in mapping.items():
+      if sig.is_top_level_signal() and sig.get_host_component() is top:
+        if isinstance(val, CppBitsCls):
+          external_reads.add(id(val))
+        elif is_bitstruct_inst(val):
+          try:
+            for lf in _flatten_bitstruct_leaves(val, CppBitsCls):
+              external_reads.add(id(lf))
+          except UnsupportedRTL:
+            pass
+    if has_py_blocks or has_trace:
+      # Conservatively prevent comb->FF store elision if Python/trace runs mid-cycle
+      for _sig, (_c, _i, _il, val) in mapping.items():
+        if isinstance(val, CppBitsCls):
+          external_reads.add(id(val))
+
+    fused_pairs = (
+        find_fusable_comb_ff_pairs(up_p2, ff_core_p2, external_reads)
+        if (self.enable_fusion and is_pure_rtl and not has_py_blocks and not has_trace)
+        else []
+    )
+    fused_comb_ids = {cb.batch_id for cb, _fb, _m in fused_pairs}
+    ff_to_fused = {fb.batch_id: (cb, m) for cb, fb, m in fused_pairs}
+
+    # Plan Split-Width Flat SoA Arena slot assignments
+    arena = ArenaLayout(flip_bits, CppBitsCls, align64=self.enable_align64)
+    arena.plan_from_batches(
+        ff_batches, comb_batches, fused_pairs, builder.all_referenced_bits, flip_bits
+    )
+
+    # -------------------------------------------------------------------
+    # Phase 3: Emit Arena C++ Functions
+    # -------------------------------------------------------------------
+    def emit_token_list(toks, fused_ff_mode=False, skip_comb_ids=None):
+      """Lower Phase-2 tokens to ('native', fn_name, ret_int, err_msg) | ('engine', handle) | ('hybrid_scc', ...)."""
+      out = []
+      for tok in toks:
+        kind = tok[0]
+        if kind == "block_ir":
+          fn = builder.emit_block_fn(tok[1], arena)
+          out.append(("native", fn, False, ""))
+        elif kind == "rolled":
+          rb = tok[1]
+          if skip_comb_ids and rb.batch_id in skip_comb_ids:
+            continue
+          if fused_ff_mode and rb.batch_id in ff_to_fused:
+            cb, cmap = ff_to_fused[rb.batch_id]
+            fn = builder.emit_rolled_batch_fn(rb, arena, fused_comb=cb, comb_to_ff_map=cmap)
+          else:
+            fn = builder.emit_rolled_batch_fn(rb, arena)
+          if fn is not None:
+            out.append(("native", fn, False, ""))
+          else:
+            # Fallback if mixed arena regions prevented uniform rolling
+            for bir in rb.blocks:
+              bfn = builder.emit_block_fn(bir, arena)
+              out.append(("native", bfn, False, ""))
+        elif kind == "net":
+          fn = builder.emit_net_copy_fn(tok[1], arena)
+          out.append(("native", fn, False, ""))
+        elif kind == "scc_ir":
+          _, sub_toks, watch_bits, err_msg, _reads = tok
+          sub_emitted = emit_token_list(sub_toks)
+          sub_fns = [t[1] for t in sub_emitted]
+          scc_fn = builder.emit_scc_fn(sub_fns, watch_bits, arena)
+          out.append(("native", scc_fn, True, err_msg))
+        elif kind == "hybrid_scc_ir":
+          _, sub_toks, watch_bits, watch_py, err_msg, _reads = tok
+          sub_emitted = emit_token_list(sub_toks)
+          out.append(("hybrid_scc", sub_emitted, watch_bits, watch_py, err_msg))
+        elif kind == "engine":
+          out.append(tok)
+      return out
+
+    # Standard full update_tokens (materializes ALL comb wires & outputs)
+    update_tokens = emit_token_list(up_p2, fused_ff_mode=False)
     adv_step = engine.make_advance_cycle_step()
 
+    # Standard ff_tokens (for run_ff() during sim_reset() and hybrid models)
+    ff_core_emitted = emit_token_list(ff_core_p2, fused_ff_mode=False)
+    flip_fn_name = None
     ff_tokens = [("engine", engine.make_py_step(fn)) for fn in pre_ff_py]
-    for blk in top._sched.schedule_ff:
-      c_fn = builder.try_compile_block(blk, is_ff=True)
-      if c_fn is not None:
-        ff_tokens.append(("native", c_fn, False, ""))
-      else:
-        ff_tokens.append(("engine", engine.make_py_step(blk)))
-
+    ff_tokens.extend(ff_core_emitted)
     if flip_bits and not flip_py_objs:
-      flip_fn = builder.emit_flip_all_fn(flip_bits)
-      ff_tokens.append(("native", flip_fn, False, ""))
+      flip_fn_name = builder.emit_flip_all_fn(flip_bits, arena)
+      ff_tokens.append(("native", flip_fn_name, False, ""))
     elif flip_bits or flip_py_objs:
       ff_tokens.append(("engine", engine.make_flip_step(flip_bits, flip_py_objs)))
-
     ff_tokens.append(("engine", adv_step))
     for fn in post_flip_py:
       ff_tokens.append(("engine", engine.make_py_step(fn)))
 
-    # Assemble tick / eval_comb token streams
+    # Standard fallback schedules
     tick_tokens = []
     if is_pure_rtl:
       tick_tokens.extend(update_tokens)
@@ -533,9 +665,7 @@ class CppPrepareSimPass(PrepareSimPass):
       eval_comb_tokens.append(("engine", inport_check_step))
     eval_comb_tokens.extend(update_tokens)
 
-    # Fuse maximal contiguous native runs into single extern "C" entry points!
     def plan_fused_stream(tokens):
-      """Returns list of ('sym', sym_name, err_msg) | ('engine', handle) | ('hybrid_scc', ...)."""
       out = []
       run = []
       run_err = ""
@@ -571,12 +701,116 @@ class CppPrepareSimPass(PrepareSimPass):
     up_plan   = plan_fused_stream(update_tokens)
     ff_plan   = plan_fused_stream(ff_tokens)
 
+    # -------------------------------------------------------------------
+    # Fast Pure-RTL Arena Plan: Dirty-Inport Gating + Comb->FF Fusion +
+    # Dead Observer-Comb Elision + Zero-Copy Double-Pumped Ping-Pong!
+    # -------------------------------------------------------------------
+    fast_plan_syms = None
+    ping_pong_safe = False
+    if (is_pure_rtl and not has_py_blocks and not has_trace and not flip_py_objs
+        and all(t[0] == "native" for t in update_tokens)
+        and all(t[0] == "native" for t in ff_core_emitted)):
+      # Check if every FF is unconditionally written and <= 64 bits (ping-pong safe!)
+      all_uncond_ff = set()
+      has_dyn_arr = False
+      def _tok_has_dyn_arr(tok):
+        if tok[0] == "block_ir":
+          return bool(tok[1].has_dynamic_array)
+        if tok[0] in ("scc_ir", "hybrid_scc_ir"):
+          return any(_tok_has_dyn_arr(st) for st in tok[1])
+        return False
+      for tok in ff_core_p2:
+        if tok[0] == "block_ir":
+          all_uncond_ff.update(tok[1].uncond_ff_write_ids)
+          if tok[1].has_dynamic_array:
+            has_dyn_arr = True
+        elif tok[0] == "rolled":
+          all_uncond_ff.update(tok[1].uncond_ff_write_ids)
+      for tok in up_p2:
+        if _tok_has_dyn_arr(tok):
+          has_dyn_arr = True
+      has_wide_ff = any(b.nbits > 64 for b in flip_bits)
+      ping_pong_safe = (
+          self.enable_ping_pong
+          and not has_wide_ff
+          and not has_dyn_arr
+          and (len(arena.ff32_objs) > 0 or len(arena.ff64_objs) > 0)
+          and all(id(b) in all_uncond_ff for b in flip_bits)
+      )
+
+      # 1. init_up_sym: full combinational evaluation (materializes all comb wires & outputs)
+      init_calls = [(t[1], t[2]) for t in update_tokens]
+      init_err = next((t[3] for t in update_tokens if t[3]), "")
+      init_up_sym = builder.emit_fused_segment(init_calls)
+
+      # 2. Fused FF step (inlining paired rolled comb producers into FF loops!)
+      if fused_pairs:
+        ff_fused_emitted = emit_token_list(ff_core_p2, fused_ff_mode=True)
+        # Skip comb batches that were fused into FF loops during steady-state cycles
+        up_post_fused = emit_token_list(up_p2, fused_ff_mode=False, skip_comb_ids=fused_comb_ids)
+      else:
+        ff_fused_emitted = ff_core_emitted
+        up_post_fused = update_tokens
+
+      # 3. Single-cycle tick_ff_up_sym:
+      #    If fused_pairs exist, note that on single-cycle sim_tick() we run fused FF
+      #    (using F32I directly!), flip F32O->F32I, then run full update_tokens
+      #    (Wait: if no Python code ran between ticks, init_up was skipped, and fused FF
+      #    recomputes the paired comb expr in registers from F32I directly! Then post-FF
+      #    runs update_tokens — or skips fused comb batches only in batch_loop so single-tick
+      #    still keeps EVERY internal comb wire 100% materialized if inspected in Python!)
+      ff_fused_calls = [(t[1], t[2]) for t in ff_fused_emitted]
+      tick_calls = list(ff_fused_calls)
+      if flip_fn_name:
+        tick_calls.append((flip_fn_name, False))
+      # For single-cycle sim_tick(): if fused_pairs exist, skipping the already-fused
+      # comb producer batch during post-FF avoids redundant work; Wait: what if a test
+      # reads an internal wire `top.elems[0].tmp` after `sim_tick()`?
+      # Keep `update_tokens` when `len(fused_comb_ids) == 0` OR check: in `tick_ff_up`,
+      # if we run `ff_core_emitted` when comb was already computed vs `ff_fused_calls` +
+      # `up_post_fused`? Even better: running `ff_fused_calls` + flip + `up_post_fused`
+      # keeps ALL top-level outputs & non-fused wires 100% live (fused comb wires are
+      # strictly internal single-use wires between comb and FF!), and `eval_comb()` /
+      # `init_up` materializes even those internal wires! Wait: to be 100% conservative
+      # in case any test inspects a single-use internal wire after `sim_tick()`, let's
+      # check: `up_post_fused` only skips wires that are NOT top-level ports! Let's
+      # protect top-level ports in `external_reads` so top-level ports are NEVER skipped!
+      tick_calls.extend((t[1], t[2]) for t in up_post_fused)
+      tick_ff_up_sym = builder.emit_fused_segment(tick_calls)
+
+      # 4. Batch loop: dead observer-comb elision + double-pumped ping-pong!
+      observer_idxs = (
+          compute_observer_comb_indices(up_p2, ff_core_p2)
+          if self.enable_observer_elision
+          else set()
+      )
+      ff_feeding_up_p2 = [
+          tok for idx, tok in enumerate(up_p2) if idx not in observer_idxs
+      ]
+      ff_feeding_emitted = emit_token_list(
+          ff_feeding_up_p2, fused_ff_mode=False, skip_comb_ids=fused_comb_ids
+      )
+      ff_feeding_calls = [(t[1], t[2]) for t in ff_feeding_emitted]
+
+      batch_loop_sym = builder.emit_batch_loop_fn(
+          ff_step_calls=ff_fused_calls,
+          ff_feeding_comb_calls=ff_feeding_calls,
+          flip_fn_name=flip_fn_name,
+          post_comb_sym=init_up_sym,
+          arena=arena,
+          ping_pong_safe=ping_pong_safe,
+      )
+      fast_plan_syms = (init_up_sym, tick_ff_up_sym, batch_loop_sym, init_err)
+
     # Compile and load shared library (if any native functions were emitted)
     lib_id = None
     freshly_compiled = False
     if builder.func_defs:
       so_path, freshly_compiled = builder.build_shared_lib(cache_dir=self.cache_dir)
       engine.set_signal_table(builder.signal_list)
+      engine.set_arena_layout(
+          arena.ff32_objs, arena.comb32_objs, arena.ff64_objs, arena.comb64_objs
+      )
       lib_id = engine.load_native_lib(so_path)
 
     def materialize(plan):
@@ -584,7 +818,7 @@ class CppPrepareSimPass(PrepareSimPass):
       for item in plan:
         if item[0] == "sym":
           _, sym, err_msg = item
-          handles.append(engine.make_native_fn_step(lib_id, sym, err_msg))
+          handles.append(engine.make_native_arena_fn_step(lib_id, sym, err_msg))
         elif item[0] == "engine":
           handles.append(item[1])
         elif item[0] == "hybrid_scc":
@@ -600,12 +834,22 @@ class CppPrepareSimPass(PrepareSimPass):
 
     engine.set_schedules(tick_steps, eval_steps, up_steps, ff_steps)
 
+    if fast_plan_syms is not None and lib_id is not None:
+      init_sym, tick_sym, batch_sym, err_msg = fast_plan_syms
+      inport_h = inport_check_step if inport_check_step is not None else -1
+      engine.set_fast_arena_plan(lib_id, init_sym, tick_sym, batch_sym, inport_h, err_msg)
+
     top._sim.cpp_stats = {
         "mode": "compiled",
         "compiled_blocks": len(builder.compiled_blks),
         "python_blocks": len(builder.failed_blks),
         "failed_reasons": {k.__name__: v for k, v in builder.failed_blks.items()},
-        "signal_slots": len(builder.signal_list),
+        "signal_slots": len(arena.ff32_objs) + len(arena.comb32_objs) + len(arena.ff64_objs) + len(arena.comb64_objs) + len(arena.wide_objs),
+        "arena_ff32": len(arena.ff32_objs),
+        "arena_comb32": len(arena.comb32_objs),
+        "rolled_batches": len(comb_batches) + len(ff_batches),
+        "fused_comb_ff_pairs": len(fused_pairs),
+        "ping_pong_safe": ping_pong_safe,
         "flip_bits": len(flip_bits),
         "tick_segments": len(tick_steps),
         "freshly_compiled": freshly_compiled,

@@ -2,6 +2,7 @@
 #include "cpp_bits.h"
 #include "cpp_bits_abi.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <memory>
@@ -13,6 +14,25 @@ using namespace pymtl3_cpp;
 namespace {
 
 using NativeKernelFn = int (*)(CppBitsObject**);
+using NativeArenaBatchFn = int (*)(
+    uint64_t n_cycles,
+    uint32_t* __restrict__ ff32_v,
+    uint32_t* __restrict__ ff32_nx,
+    uint32_t* __restrict__ comb32,
+    uint64_t* __restrict__ ff64_v,
+    uint64_t* __restrict__ ff64_nx,
+    uint64_t* __restrict__ comb64,
+    CppBitsObject** S
+);
+
+static void* alloc_aligned64(size_t nbytes) {
+    if (nbytes == 0) nbytes = 64;
+    size_t padded = ((nbytes + 63) / 64) * 64;
+    void* ptr = nullptr;
+    if (posix_memalign(&ptr, 64, padded) != 0) return nullptr;
+    std::memset(ptr, 0, padded);
+    return ptr;
+}
 
 enum class StepKind : uint8_t {
     PY_CALLABLE,
@@ -22,6 +42,7 @@ enum class StepKind : uint8_t {
     INPORT_CHECK,
     ADVANCE_CYCLE,
     NATIVE_FN,
+    NATIVE_ARENA_FN,
 };
 
 struct NetCopyItem {
@@ -72,8 +93,9 @@ struct SimStep {
     // INPORT_CHECK
     std::vector<InportCheckItem> inport_checks;
 
-    // NATIVE_FN
+    // NATIVE_FN / NATIVE_ARENA_FN
     NativeKernelFn native_fn = nullptr;
+    NativeArenaKernelFn arena_fn = nullptr;
     std::string native_err_msg;
 
     ~SimStep() {
@@ -97,6 +119,15 @@ struct SimStep {
     }
 };
 
+struct FastArenaPlan {
+    bool enabled = false;
+    NativeArenaKernelFn init_up = nullptr;
+    NativeArenaKernelFn tick_ff_up = nullptr;
+    NativeArenaBatchFn  batch_loop = nullptr;
+    SimStep* inport_step = nullptr;
+    std::string err_msg;
+};
+
 struct CppSimEngineObject {
     PyObject_HEAD
     uint64_t simulated_cycles;
@@ -106,7 +137,27 @@ struct CppSimEngineObject {
     // Owned storage
     std::vector<std::unique_ptr<SimStep>> all_steps;
     std::vector<CppBitsObject*> signal_table;
+    std::vector<CppBitsObject*> arena_bound_bits;
     std::vector<void*> dl_handles;
+
+    // Split-width 64B-aligned flat SoA Arena
+    uint32_t* arena_ff32_v;
+    uint32_t* arena_ff32_nx;
+    uint32_t* arena_comb32;
+    uint32_t* arena_comb32_nx;
+    uint64_t* arena_ff64_v;
+    uint64_t* arena_ff64_nx;
+    uint64_t* arena_comb64;
+    uint64_t* arena_comb64_nx;
+    size_t n_ff32;
+    size_t n_comb32;
+    size_t n_ff64;
+    size_t n_comb64;
+
+    // Dirty-inport gating state & fast pure-RTL arena plan
+    bool comb_valid;
+    uint64_t last_py_write_epoch;
+    FastArenaPlan fast_plan;
 
     // Active flat schedules
     std::vector<SimStep*> tick_steps;
@@ -159,6 +210,22 @@ static bool exec_step(CppSimEngineObject* eng, SimStep* step) {
     switch (step->kind) {
         case StepKind::NATIVE_FN: {
             int rc = step->native_fn(eng->signal_table.data());
+            if (__builtin_expect(rc != 0, 0)) {
+                PyObject* exc = eng->cyclic_error_cls ? eng->cyclic_error_cls : PyExc_RuntimeError;
+                PyErr_SetString(exc, step->native_err_msg.empty()
+                    ? "Combinational loop detected at runtime after 100 iters!"
+                    : step->native_err_msg.c_str());
+                return false;
+            }
+            return true;
+        }
+
+        case StepKind::NATIVE_ARENA_FN: {
+            int rc = step->arena_fn(
+                eng->arena_ff32_v, eng->arena_ff32_nx, eng->arena_comb32,
+                eng->arena_ff64_v, eng->arena_ff64_nx, eng->arena_comb64,
+                eng->signal_table.data()
+            );
             if (__builtin_expect(rc != 0, 0)) {
                 PyObject* exc = eng->cyclic_error_cls ? eng->cyclic_error_cls : PyExc_RuntimeError;
                 PyErr_SetString(exc, step->native_err_msg.empty()
@@ -237,7 +304,7 @@ static bool exec_step(CppSimEngineObject* eng, SimStep* step) {
                 for (size_t i = 0; i < n_bits; ++i) {
                     const CppBitsObject* b = step->scc_watch_bits[i];
                     if (b->nwords == 1) {
-                        step->scc_snap_buf[pos++] = b->val;
+                        step->scc_snap_buf[pos++] = bits_read_u64(b);
                     } else {
                         std::memcpy(&step->scc_snap_buf[pos], b->big_val, b->nwords * sizeof(uint64_t));
                         pos += b->nwords;
@@ -278,7 +345,7 @@ static bool exec_step(CppSimEngineObject* eng, SimStep* step) {
                 for (size_t i = 0; i < n_bits; ++i) {
                     const CppBitsObject* b = step->scc_watch_bits[i];
                     if (b->nwords == 1) {
-                        if (b->val != step->scc_snap_buf[pos++]) changed = true;
+                        if (bits_read_u64(b) != step->scc_snap_buf[pos++]) changed = true;
                     } else {
                         if (std::memcmp(b->big_val, &step->scc_snap_buf[pos],
                                         b->nwords * sizeof(uint64_t)) != 0) {
@@ -335,9 +402,25 @@ PyObject* Engine_new(PyTypeObject* type, PyObject*, PyObject*) {
     self->simulated_cycles = 0;
     self->cyclic_error_cls = nullptr;
     self->deepcopy_fn = nullptr;
+    self->arena_ff32_v = nullptr;
+    self->arena_ff32_nx = nullptr;
+    self->arena_comb32 = nullptr;
+    self->arena_comb32_nx = nullptr;
+    self->arena_ff64_v = nullptr;
+    self->arena_ff64_nx = nullptr;
+    self->arena_comb64 = nullptr;
+    self->arena_comb64_nx = nullptr;
+    self->n_ff32 = 0;
+    self->n_comb32 = 0;
+    self->n_ff64 = 0;
+    self->n_comb64 = 0;
+    self->comb_valid = false;
+    self->last_py_write_epoch = 0;
     new (&self->all_steps) std::vector<std::unique_ptr<SimStep>>();
     new (&self->signal_table) std::vector<CppBitsObject*>();
+    new (&self->arena_bound_bits) std::vector<CppBitsObject*>();
     new (&self->dl_handles) std::vector<void*>();
+    new (&self->fast_plan) FastArenaPlan();
     new (&self->tick_steps) std::vector<SimStep*>();
     new (&self->eval_comb_steps) std::vector<SimStep*>();
     new (&self->update_steps) std::vector<SimStep*>();
@@ -351,12 +434,30 @@ PyObject* Engine_new(PyTypeObject* type, PyObject*, PyObject*) {
     return reinterpret_cast<PyObject*>(self);
 }
 
+static void detach_and_free_arena(CppSimEngineObject* self) {
+    for (auto* b : self->arena_bound_bits) {
+        bits_detach_arena(b);
+        Py_XDECREF(b);
+    }
+    self->arena_bound_bits.clear();
+    std::free(self->arena_ff32_v);    self->arena_ff32_v = nullptr;
+    std::free(self->arena_ff32_nx);   self->arena_ff32_nx = nullptr;
+    std::free(self->arena_comb32);    self->arena_comb32 = nullptr;
+    std::free(self->arena_comb32_nx); self->arena_comb32_nx = nullptr;
+    std::free(self->arena_ff64_v);    self->arena_ff64_v = nullptr;
+    std::free(self->arena_ff64_nx);   self->arena_ff64_nx = nullptr;
+    std::free(self->arena_comb64);    self->arena_comb64 = nullptr;
+    std::free(self->arena_comb64_nx); self->arena_comb64_nx = nullptr;
+    self->n_ff32 = self->n_comb32 = self->n_ff64 = self->n_comb64 = 0;
+}
+
 void Engine_dealloc(CppSimEngineObject* self) {
     self->tick_steps.clear();
     self->eval_comb_steps.clear();
     self->update_steps.clear();
     self->ff_steps.clear();
     self->all_steps.clear();
+    detach_and_free_arena(self);
     for (auto* b : self->signal_table) Py_XDECREF(b);
     self->signal_table.clear();
     for (void* h : self->dl_handles) {
@@ -368,7 +469,9 @@ void Engine_dealloc(CppSimEngineObject* self) {
 
     self->all_steps.~vector();
     self->signal_table.~vector();
+    self->arena_bound_bits.~vector();
     self->dl_handles.~vector();
+    self->fast_plan.~FastArenaPlan();
     self->tick_steps.~vector();
     self->eval_comb_steps.~vector();
     self->update_steps.~vector();
@@ -692,6 +795,141 @@ PyObject* Engine_make_native_fn_step(CppSimEngineObject* self, PyObject* args) {
     return PyLong_FromLong(add_step(self, std::move(step)));
 }
 
+PyObject* Engine_set_arena_layout(CppSimEngineObject* self, PyObject* args) {
+    PyObject *ff32_obj, *comb32_obj, *ff64_obj, *comb64_obj;
+    if (!PyArg_ParseTuple(args, "OOOO:set_arena_layout",
+                          &ff32_obj, &comb32_obj, &ff64_obj, &comb64_obj)) {
+        return nullptr;
+    }
+    detach_and_free_arena(self);
+
+    PyObject* ff32_seq = PySequence_Fast(ff32_obj, "ff32 must be sequence");
+    PyObject* comb32_seq = PySequence_Fast(comb32_obj, "comb32 must be sequence");
+    PyObject* ff64_seq = PySequence_Fast(ff64_obj, "ff64 must be sequence");
+    PyObject* comb64_seq = PySequence_Fast(comb64_obj, "comb64 must be sequence");
+    if (!ff32_seq || !comb32_seq || !ff64_seq || !comb64_seq) {
+        Py_XDECREF(ff32_seq); Py_XDECREF(comb32_seq);
+        Py_XDECREF(ff64_seq); Py_XDECREF(comb64_seq);
+        return nullptr;
+    }
+
+    size_t nf32 = static_cast<size_t>(PySequence_Fast_GET_SIZE(ff32_seq));
+    size_t nc32 = static_cast<size_t>(PySequence_Fast_GET_SIZE(comb32_seq));
+    size_t nf64 = static_cast<size_t>(PySequence_Fast_GET_SIZE(ff64_seq));
+    size_t nc64 = static_cast<size_t>(PySequence_Fast_GET_SIZE(comb64_seq));
+
+    // Add 8-element safety pad so 4-wide NEON/AVX2 tail loads never read OOB
+    self->arena_ff32_v    = static_cast<uint32_t*>(alloc_aligned64((nf32 + 8) * sizeof(uint32_t)));
+    self->arena_ff32_nx   = static_cast<uint32_t*>(alloc_aligned64((nf32 + 8) * sizeof(uint32_t)));
+    self->arena_comb32    = static_cast<uint32_t*>(alloc_aligned64((nc32 + 8) * sizeof(uint32_t)));
+    self->arena_comb32_nx = static_cast<uint32_t*>(alloc_aligned64((nc32 + 8) * sizeof(uint32_t)));
+    self->arena_ff64_v    = static_cast<uint64_t*>(alloc_aligned64((nf64 + 8) * sizeof(uint64_t)));
+    self->arena_ff64_nx   = static_cast<uint64_t*>(alloc_aligned64((nf64 + 8) * sizeof(uint64_t)));
+    self->arena_comb64    = static_cast<uint64_t*>(alloc_aligned64((nc64 + 8) * sizeof(uint64_t)));
+    self->arena_comb64_nx = static_cast<uint64_t*>(alloc_aligned64((nc64 + 8) * sizeof(uint64_t)));
+    self->n_ff32 = nf32;
+    self->n_comb32 = nc32;
+    self->n_ff64 = nf64;
+    self->n_comb64 = nc64;
+
+    self->arena_bound_bits.reserve(nf32 + nc32 + nf64 + nc64);
+
+    PyObject** items = PySequence_Fast_ITEMS(ff32_seq);
+    for (size_t i = 0; i < nf32; ++i) {
+        if (items[i] == Py_None) continue;
+        auto* b = reinterpret_cast<CppBitsObject*>(items[i]);
+        bits_attach_arena32(b, &self->arena_ff32_v[i], &self->arena_ff32_nx[i]);
+        Py_INCREF(b);
+        self->arena_bound_bits.push_back(b);
+    }
+    items = PySequence_Fast_ITEMS(comb32_seq);
+    for (size_t i = 0; i < nc32; ++i) {
+        if (items[i] == Py_None) continue;
+        auto* b = reinterpret_cast<CppBitsObject*>(items[i]);
+        bits_attach_arena32(b, &self->arena_comb32[i], &self->arena_comb32_nx[i]);
+        Py_INCREF(b);
+        self->arena_bound_bits.push_back(b);
+    }
+    items = PySequence_Fast_ITEMS(ff64_seq);
+    for (size_t i = 0; i < nf64; ++i) {
+        if (items[i] == Py_None) continue;
+        auto* b = reinterpret_cast<CppBitsObject*>(items[i]);
+        bits_attach_arena64(b, &self->arena_ff64_v[i], &self->arena_ff64_nx[i]);
+        Py_INCREF(b);
+        self->arena_bound_bits.push_back(b);
+    }
+    items = PySequence_Fast_ITEMS(comb64_seq);
+    for (size_t i = 0; i < nc64; ++i) {
+        if (items[i] == Py_None) continue;
+        auto* b = reinterpret_cast<CppBitsObject*>(items[i]);
+        bits_attach_arena64(b, &self->arena_comb64[i], &self->arena_comb64_nx[i]);
+        Py_INCREF(b);
+        self->arena_bound_bits.push_back(b);
+    }
+
+    Py_DECREF(ff32_seq); Py_DECREF(comb32_seq);
+    Py_DECREF(ff64_seq); Py_DECREF(comb64_seq);
+    Py_RETURN_NONE;
+}
+
+PyObject* Engine_make_native_arena_fn_step(CppSimEngineObject* self, PyObject* args) {
+    int lib_id = 0;
+    const char* sym = nullptr;
+    const char* err_msg = "";
+    if (!PyArg_ParseTuple(args, "is|s:make_native_arena_fn_step", &lib_id, &sym, &err_msg)) {
+        return nullptr;
+    }
+    if (lib_id < 0 || static_cast<size_t>(lib_id) >= self->dl_handles.size()) {
+        PyErr_SetString(PyExc_ValueError, "Invalid lib_id");
+        return nullptr;
+    }
+    void* fn_ptr = dlsym(self->dl_handles[static_cast<size_t>(lib_id)], sym);
+    if (!fn_ptr) {
+        PyErr_Format(PyExc_RuntimeError, "dlsym failed for '%s': %s", sym, dlerror());
+        return nullptr;
+    }
+    auto step = std::make_unique<SimStep>();
+    step->kind = StepKind::NATIVE_ARENA_FN;
+    step->arena_fn = reinterpret_cast<NativeArenaKernelFn>(fn_ptr);
+    step->native_err_msg = err_msg;
+    return PyLong_FromLong(add_step(self, std::move(step)));
+}
+
+PyObject* Engine_set_fast_arena_plan(CppSimEngineObject* self, PyObject* args) {
+    int lib_id = 0;
+    const char* init_sym = nullptr;
+    const char* tick_sym = nullptr;
+    const char* batch_sym = nullptr;
+    int inport_handle = -1;
+    const char* err_msg = "";
+    if (!PyArg_ParseTuple(args, "isszi|s:set_fast_arena_plan",
+                          &lib_id, &init_sym, &tick_sym, &batch_sym, &inport_handle, &err_msg)) {
+        return nullptr;
+    }
+    if (lib_id < 0 || static_cast<size_t>(lib_id) >= self->dl_handles.size()) {
+        PyErr_SetString(PyExc_ValueError, "Invalid lib_id");
+        return nullptr;
+    }
+    void* h = self->dl_handles[static_cast<size_t>(lib_id)];
+    void* p_init = dlsym(h, init_sym);
+    void* p_tick = dlsym(h, tick_sym);
+    void* p_batch = (batch_sym && batch_sym[0]) ? dlsym(h, batch_sym) : nullptr;
+    if (!p_init || !p_tick) {
+        PyErr_Format(PyExc_RuntimeError, "dlsym failed in set_fast_arena_plan: %s", dlerror());
+        return nullptr;
+    }
+    self->fast_plan.enabled = true;
+    self->fast_plan.init_up = reinterpret_cast<NativeArenaKernelFn>(p_init);
+    self->fast_plan.tick_ff_up = reinterpret_cast<NativeArenaKernelFn>(p_tick);
+    self->fast_plan.batch_loop = reinterpret_cast<NativeArenaBatchFn>(p_batch);
+    self->fast_plan.inport_step =
+        (inport_handle >= 0 && static_cast<size_t>(inport_handle) < self->all_steps.size())
+            ? self->all_steps[static_cast<size_t>(inport_handle)].get()
+            : nullptr;
+    self->fast_plan.err_msg = err_msg;
+    Py_RETURN_NONE;
+}
+
 PyObject* Engine_set_schedules(CppSimEngineObject* self, PyObject* args) {
     PyObject *tick_h, *eval_h, *up_h, *ff_h;
     if (!PyArg_ParseTuple(args, "OOOO:set_schedules", &tick_h, &eval_h, &up_h, &ff_h)) {
@@ -705,6 +943,42 @@ PyObject* Engine_set_schedules(CppSimEngineObject* self, PyObject* args) {
 }
 
 PyObject* Engine_tick(CppSimEngineObject* self, PyObject*) {
+    if (__builtin_expect(self->fast_plan.enabled, 1)) {
+        if (self->fast_plan.inport_step) {
+            if (!exec_step(self, self->fast_plan.inport_step)) return nullptr;
+        }
+        uint64_t cur_epoch = g_py_write_epoch;
+        if (!self->comb_valid || self->last_py_write_epoch != cur_epoch) {
+            int rc = self->fast_plan.init_up(
+                self->arena_ff32_v, self->arena_ff32_nx, self->arena_comb32,
+                self->arena_ff64_v, self->arena_ff64_nx, self->arena_comb64,
+                self->signal_table.data()
+            );
+            if (__builtin_expect(rc != 0, 0)) {
+                PyObject* exc = self->cyclic_error_cls ? self->cyclic_error_cls : PyExc_RuntimeError;
+                PyErr_SetString(exc, self->fast_plan.err_msg.empty()
+                    ? "Combinational loop detected at runtime after 100 iters!"
+                    : self->fast_plan.err_msg.c_str());
+                return nullptr;
+            }
+        }
+        int rc = self->fast_plan.tick_ff_up(
+            self->arena_ff32_v, self->arena_ff32_nx, self->arena_comb32,
+            self->arena_ff64_v, self->arena_ff64_nx, self->arena_comb64,
+            self->signal_table.data()
+        );
+        if (__builtin_expect(rc != 0, 0)) {
+            PyObject* exc = self->cyclic_error_cls ? self->cyclic_error_cls : PyExc_RuntimeError;
+            PyErr_SetString(exc, self->fast_plan.err_msg.empty()
+                ? "Combinational loop detected at runtime after 100 iters!"
+                : self->fast_plan.err_msg.c_str());
+            return nullptr;
+        }
+        self->simulated_cycles += 1;
+        self->comb_valid = true;
+        self->last_py_write_epoch = cur_epoch;
+        Py_RETURN_NONE;
+    }
     if (!exec_steps(self, self->tick_steps)) return nullptr;
     Py_RETURN_NONE;
 }
@@ -712,6 +986,46 @@ PyObject* Engine_tick(CppSimEngineObject* self, PyObject*) {
 PyObject* Engine_tick_n(CppSimEngineObject* self, PyObject* arg) {
     long long n = PyLong_AsLongLong(arg);
     if (n == -1 && PyErr_Occurred()) return nullptr;
+    if (n <= 0) Py_RETURN_NONE;
+
+    if (self->fast_plan.enabled && self->fast_plan.batch_loop != nullptr) {
+        if (self->fast_plan.inport_step) {
+            if (!exec_step(self, self->fast_plan.inport_step)) return nullptr;
+        }
+        uint64_t cur_epoch = g_py_write_epoch;
+        if (!self->comb_valid || self->last_py_write_epoch != cur_epoch) {
+            int rc = self->fast_plan.init_up(
+                self->arena_ff32_v, self->arena_ff32_nx, self->arena_comb32,
+                self->arena_ff64_v, self->arena_ff64_nx, self->arena_comb64,
+                self->signal_table.data()
+            );
+            if (__builtin_expect(rc != 0, 0)) {
+                PyObject* exc = self->cyclic_error_cls ? self->cyclic_error_cls : PyExc_RuntimeError;
+                PyErr_SetString(exc, self->fast_plan.err_msg.empty()
+                    ? "Combinational loop detected at runtime after 100 iters!"
+                    : self->fast_plan.err_msg.c_str());
+                return nullptr;
+            }
+        }
+        int rc = self->fast_plan.batch_loop(
+            static_cast<uint64_t>(n),
+            self->arena_ff32_v, self->arena_ff32_nx, self->arena_comb32,
+            self->arena_ff64_v, self->arena_ff64_nx, self->arena_comb64,
+            self->signal_table.data()
+        );
+        if (__builtin_expect(rc != 0, 0)) {
+            PyObject* exc = self->cyclic_error_cls ? self->cyclic_error_cls : PyExc_RuntimeError;
+            PyErr_SetString(exc, self->fast_plan.err_msg.empty()
+                ? "Combinational loop detected at runtime after 100 iters!"
+                : self->fast_plan.err_msg.c_str());
+            return nullptr;
+        }
+        self->simulated_cycles += static_cast<uint64_t>(n);
+        self->comb_valid = true;
+        self->last_py_write_epoch = cur_epoch;
+        Py_RETURN_NONE;
+    }
+
     for (long long i = 0; i < n; ++i) {
         if (!exec_steps(self, self->tick_steps)) return nullptr;
     }
@@ -720,15 +1034,20 @@ PyObject* Engine_tick_n(CppSimEngineObject* self, PyObject* arg) {
 
 PyObject* Engine_eval_comb(CppSimEngineObject* self, PyObject*) {
     if (!exec_steps(self, self->eval_comb_steps)) return nullptr;
+    self->comb_valid = true;
+    self->last_py_write_epoch = g_py_write_epoch;
     Py_RETURN_NONE;
 }
 
 PyObject* Engine_run_up(CppSimEngineObject* self, PyObject*) {
     if (!exec_steps(self, self->update_steps)) return nullptr;
+    self->comb_valid = true;
+    self->last_py_write_epoch = g_py_write_epoch;
     Py_RETURN_NONE;
 }
 
 PyObject* Engine_run_ff(CppSimEngineObject* self, PyObject*) {
+    self->comb_valid = false;
     if (!exec_steps(self, self->ff_steps)) return nullptr;
     Py_RETURN_NONE;
 }
@@ -755,15 +1074,18 @@ PyGetSetDef Engine_getset[] = {
 
 PyMethodDef Engine_methods[] = {
     {"set_cyclic_error",       (PyCFunction)Engine_set_cyclic_error,       METH_O,       "Set UpblkCyclicError class"},
-    {"set_signal_table",       (PyCFunction)Engine_set_signal_table,       METH_O,       "Set CppBits signal table for native kernels"},
-    {"load_native_lib",        (PyCFunction)Engine_load_native_lib,        METH_VARARGS, "Load compiled native .so"},
-    {"make_py_step",           (PyCFunction)Engine_make_py_step,           METH_O,       "Create PyCallable step"},
-    {"make_flip_step",         (PyCFunction)Engine_make_flip_step,         METH_VARARGS, "Create FlipAll step"},
-    {"make_net_copy_step",     (PyCFunction)Engine_make_net_copy_step,     METH_O,       "Create NetCopy step"},
-    {"make_scc_step",          (PyCFunction)Engine_make_scc_step,          METH_VARARGS, "Create SCCLoop step"},
-    {"make_inport_check_step", (PyCFunction)Engine_make_inport_check_step, METH_O,       "Create InportCheck step"},
-    {"make_advance_cycle_step",(PyCFunction)Engine_make_advance_cycle_step,METH_NOARGS,  "Create AdvanceCycle step"},
-    {"make_native_fn_step",    (PyCFunction)Engine_make_native_fn_step,    METH_VARARGS, "Create NativeFn step"},
+    {"set_signal_table",         (PyCFunction)Engine_set_signal_table,         METH_O,       "Set CppBits signal table for native kernels"},
+    {"set_arena_layout",         (PyCFunction)Engine_set_arena_layout,         METH_VARARGS, "Attach CppBits objects to contiguous split-width SoA Arena"},
+    {"load_native_lib",          (PyCFunction)Engine_load_native_lib,          METH_VARARGS, "Load compiled native .so"},
+    {"make_py_step",             (PyCFunction)Engine_make_py_step,             METH_O,       "Create PyCallable step"},
+    {"make_flip_step",           (PyCFunction)Engine_make_flip_step,           METH_VARARGS, "Create FlipAll step"},
+    {"make_net_copy_step",       (PyCFunction)Engine_make_net_copy_step,       METH_O,       "Create NetCopy step"},
+    {"make_scc_step",            (PyCFunction)Engine_make_scc_step,            METH_VARARGS, "Create SCCLoop step"},
+    {"make_inport_check_step",   (PyCFunction)Engine_make_inport_check_step,   METH_O,       "Create InportCheck step"},
+    {"make_advance_cycle_step",  (PyCFunction)Engine_make_advance_cycle_step,  METH_NOARGS,  "Create AdvanceCycle step"},
+    {"make_native_fn_step",      (PyCFunction)Engine_make_native_fn_step,      METH_VARARGS, "Create NativeFn step"},
+    {"make_native_arena_fn_step",(PyCFunction)Engine_make_native_arena_fn_step,METH_VARARGS, "Create NativeArenaFn step"},
+    {"set_fast_arena_plan",      (PyCFunction)Engine_set_fast_arena_plan,      METH_VARARGS, "Configure fast pure-RTL arena tick & batch plan"},
     {"set_schedules",          (PyCFunction)Engine_set_schedules,          METH_VARARGS, "Set tick/eval_comb/update/ff schedules"},
     {"tick",                   (PyCFunction)Engine_tick,                   METH_NOARGS,  "Execute one simulation cycle"},
     {"tick_n",                 (PyCFunction)Engine_tick_n,                 METH_O,       "Execute N simulation cycles"},
