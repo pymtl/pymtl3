@@ -118,16 +118,29 @@ class CppKernelBuilder:
   """Builds a C++17 translation unit for arena-backed native kernels,
   rolled SIMD batches, fused segments, and ping-pong batch loops."""
 
-  def __init__(self, top, signal_object_mapping, flip_bits=None):
+  def __init__(self, top, signal_object_mapping, flip_bits=None, const_sig_vals=None):
     self.top = top
     self.cpp_ext = load_cpp_ext()
     self.CppBitsCls = self.cpp_ext.Bits
     self.signal_object_mapping = signal_object_mapping
     self.flip_ids = {id(b) for b in (flip_bits or ())}
+    self.const_sig_vals = const_sig_vals or {}
 
     # Global fallback signal table: CppBitsObject* S[slot] (for wide/dynamic arrays)
     self.signal_list = []
     self._sig_id_to_slot = {}
+
+    # Content-deduplicated constant ROM tables (e.g., imem[128] shared across all cores)
+    self._rom_cache = {}      # tuple_of_u32_vals -> rom_name
+    self._rom_counter = 0
+
+    # Deduplicated <=32b scalar dynamic signal arrays (candidates for in-place C32 slabs)
+    self.scalar_dyn_arrays = {}   # arr_key -> (aid, objs, nbits)
+    self.dyn_arr_reads = {}       # arr_key -> set of (blk, is_ff)
+    self.dyn_arr_writes = {}      # arr_key -> set of (blk, is_ff)
+    self.dyn_arr_non_nb_writes = set()  # arr_keys written via blocking @=
+    self._dyn_arr_counter = 0
+    self.has_unpromotable_dyn_array = False
 
     # All referenced live CppBits objects (for ArenaLayout planning)
     self.all_referenced_bits = []
@@ -178,6 +191,86 @@ class CppKernelBuilder:
   def _next_arr_name(self):
     self._arr_counter += 1
     return f"_arr_{self._arr_counter}"
+
+  def intern_const_rom(self, vals_tuple):
+    name = self._rom_cache.get(vals_tuple)
+    if name is None:
+      self._rom_counter += 1
+      name = f"_rom_{self._rom_counter}"
+      self._rom_cache[vals_tuple] = name
+      vals_s = ", ".join(f"{int(v) & 0xFFFFFFFF}U" for v in vals_tuple)
+      self.static_decls.append(f"static const uint32_t {name}[{len(vals_tuple)}] = {{{vals_s}}};")
+    return name
+
+  def intern_scalar_dyn_array(self, objs, nbits, blk, is_ff, is_write, non_blocking=False):
+    arr_key = tuple(id(x) for x in objs)
+    entry = self.scalar_dyn_arrays.get(arr_key)
+    if entry is None:
+      self._dyn_arr_counter += 1
+      aid = self._dyn_arr_counter
+      entry = (aid, list(objs), nbits)
+      self.scalar_dyn_arrays[arr_key] = entry
+      self.dyn_arr_reads[arr_key] = set()
+      self.dyn_arr_writes[arr_key] = set()
+      for x in objs:
+        self.register_ref_bits(x)
+    else:
+      aid = entry[0]
+    if is_write:
+      self.dyn_arr_writes[arr_key].add((blk, is_ff))
+      if not non_blocking:
+        self.dyn_arr_non_nb_writes.add(arr_key)
+    else:
+      self.dyn_arr_reads[arr_key].add((blk, is_ff))
+    return aid
+
+  def emit_scalar_dyn_array_accessors(self, promoted_bases: dict):
+    """Emit static inline read/write accessors for every registered <=32b scalar
+    dynamic array: direct C32[base + idx] for promoted in-place slabs, or
+    fallback S[_arr[idx]] pointer table otherwise."""
+    for arr_key, (aid, objs, nbits) in self.scalar_dyn_arrays.items():
+      n = len(objs)
+      mask_v = _mask_lit(nbits, True)
+      is_pow2 = (n & (n - 1)) == 0
+      idx_e = f"(idx & {n - 1}U)" if is_pow2 else f"(idx < {n}U ? idx : 0U)"
+      if arr_key in promoted_bases:
+        base = promoted_bases[arr_key]
+        self.static_decls.append(
+            f"static inline uint32_t _dyn_r_{aid}(const uint32_t* __restrict__ C32, "
+            f"CppBitsObject** __restrict__ S, uint32_t idx) noexcept {{\n"
+            f"  (void)S; return C32[{base}U + {idx_e}];\n}}"
+        )
+        wr_val = "v" if nbits == 32 else f"(v & {mask_v})"
+        self.static_decls.append(
+            f"static inline void _dyn_wn_{aid}(uint32_t* __restrict__ C32, "
+            f"CppBitsObject** __restrict__ S, uint32_t idx, uint32_t v) noexcept {{\n"
+            f"  (void)S; C32[{base}U + {idx_e}] = {wr_val};\n}}"
+        )
+        self.static_decls.append(
+            f"static inline void _dyn_w_{aid}(uint32_t* __restrict__ C32, "
+            f"CppBitsObject** __restrict__ S, uint32_t idx, uint32_t v) noexcept {{\n"
+            f"  (void)S; C32[{base}U + {idx_e}] = {wr_val};\n}}"
+        )
+      else:
+        arr_name = self._next_arr_name()
+        slots = [self.intern_signal(x) for x in objs]
+        vals = ", ".join(str(s) for s in slots)
+        self.static_decls.append(f"static const uint32_t {arr_name}[{n}] = {{{vals}}};")
+        self.static_decls.append(
+            f"static inline uint32_t _dyn_r_{aid}(const uint32_t* __restrict__ C32, "
+            f"CppBitsObject** __restrict__ S, uint32_t idx) noexcept {{\n"
+            f"  (void)C32; return static_cast<uint32_t>(bits_read_u64(S[{arr_name}[{idx_e}]]));\n}}"
+        )
+        self.static_decls.append(
+            f"static inline void _dyn_wn_{aid}(uint32_t* __restrict__ C32, "
+            f"CppBitsObject** __restrict__ S, uint32_t idx, uint32_t v) noexcept {{\n"
+            f"  (void)C32; bits_write_next_u64(S[{arr_name}[{idx_e}]], static_cast<uint64_t>(v));\n}}"
+        )
+        self.static_decls.append(
+            f"static inline void _dyn_w_{aid}(uint32_t* __restrict__ C32, "
+            f"CppBitsObject** __restrict__ S, uint32_t idx, uint32_t v) noexcept {{\n"
+            f"  (void)C32; bits_write_u64(S[{arr_name}[{idx_e}]], static_cast<uint64_t>(v));\n}}"
+        )
 
   # -----------------------------------------------------------------------
   # Phase 1: Compile a single @update or @update_ff block into symbolic IR
@@ -232,7 +325,7 @@ class CppKernelBuilder:
       code_id = (code_obj.co_filename, code_obj.co_firstlineno, code_obj.co_name) if code_obj else id(blk)
 
     for use_u32 in (True, False):
-      compiler = _BlockCompiler(self, hostobj, env, is_ff, use_u32=use_u32)
+      compiler = _BlockCompiler(self, hostobj, env, is_ff, use_u32=use_u32, blk=blk)
       try:
         ir = compiler.compile_func_to_ir(blk, fn_def, code_id)
         for obj, _nb, _h in ir.sig_params:
@@ -255,9 +348,11 @@ class CppKernelBuilder:
   # Phase 3: Emit Arena-Backed C++ Functions
   # -----------------------------------------------------------------------
 
-  def emit_block_fn(self, ir: CompiledBlockIR, arena: ArenaLayout):
+  def emit_block_fn(self, ir: CompiledBlockIR, arena: ArenaLayout, preserve_ff_objs=None):
     fn_name = self._next_fn_name("_blk")
-    src = emit_single_block_arena_cpp(ir, arena, self.intern_signal, fn_name)
+    src = emit_single_block_arena_cpp(
+        ir, arena, self.intern_signal, fn_name, preserve_ff_objs=preserve_ff_objs
+    )
     self.func_defs.append(src)
     return fn_name
 
@@ -533,20 +628,28 @@ class _Need64Bit(Exception):
   """Internal signal to retry lowering in 64-bit mode when a >32-bit operand is seen."""
 
 
+class _AbortPredication(Exception):
+  """Internal signal to abort branchless SSA predication and fall back to normal codegen."""
+
+
 class _BlockCompiler:
-  def __init__(self, builder: CppKernelBuilder, hostobj, env: dict, is_ff: bool, use_u32: bool):
+  def __init__(self, builder: CppKernelBuilder, hostobj, env: dict, is_ff: bool, use_u32: bool, blk=None):
     self.builder = builder
     self.CppBitsCls = builder.CppBitsCls
     self.hostobj = hostobj
     self.env = env
     self.is_ff = is_ff
     self.use_u32 = use_u32
+    self.blk = blk
 
     self.locals = {}
     self.const_locals = {}
     self.declared_locals = []
     self.declared_locals_set = set()
     self._tmp_counter = 0
+    self._ssa_sig_env = None
+    self._ssa_loc_env = None
+    self._speculative_guard = False
 
     # Symbolic parameter tables (for Template-Guided Loop Rolling!)
     self.sig_params = []        # list of (bits_obj, nbits, is_ff_hint)
@@ -592,14 +695,22 @@ class _BlockCompiler:
                 and isinstance(s.value.value, str))
     ]
 
-    # Detect single top-level `if (cond): ... else: ...` for loop-invariant reset hoisting!
-    if len(stmts) == 1 and isinstance(stmts[0], ast.If) and self.is_ff:
+    # Detect single top-level `if (cond): ... else: ...` (with non-empty else,
+    # e.g. `if s.reset: ... else: ...`) for loop-invariant reset hoisting!
+    # Single-branch `if s.en: ...` (empty orelse, e.g. RegEn) goes to flat SSA predication.
+    if len(stmts) == 1 and isinstance(stmts[0], ast.If) and self.is_ff and stmts[0].orelse:
       if_node = stmts[0]
       cond_sym = self._compile_bool_expr(if_node.test)
       cond_pidxs = [int(m.group(2)) for m in re.finditer(r"@@(R):(\d+)@@", cond_sym)]
-      then_lines, then_u = self._compile_stmt_list(if_node.body)
-      else_lines, else_u = self._compile_stmt_list(if_node.orelse) if if_node.orelse else ([], set())
-      uncond_ff = (then_u & else_u) if if_node.orelse else set()
+      # Try generalized branchless SSA predication inside both reset & run branches
+      # so inner `if (en):` enables vectorize 4-wide NEON and all FFs are unconditionally written!
+      pred = self._try_compile_predicated_reset_ff(if_node.body, if_node.orelse)
+      if pred is not None:
+        then_lines, else_lines, uncond_ff = pred
+      else:
+        then_lines, then_u = self._compile_stmt_list(if_node.body)
+        else_lines, else_u = self._compile_stmt_list(if_node.orelse) if if_node.orelse else ([], set())
+        uncond_ff = (then_u & else_u) if if_node.orelse else set()
       top_if_info = (cond_sym, cond_pidxs, then_lines, else_lines)
       lines = [f"if ({cond_sym}) {{"] + ["  " + ln for ln in then_lines]
       if else_lines:
@@ -607,7 +718,11 @@ class _BlockCompiler:
         lines.extend(["  " + ln for ln in else_lines])
       lines.append("}")
     else:
-      lines, uncond_ff = self._compile_stmt_list(stmts)
+      pred = self._try_compile_predicated_block(stmts)
+      if pred is not None:
+        lines, uncond_ff = pred
+      else:
+        lines, uncond_ff = self._compile_stmt_list(stmts)
 
     is_pure_comb = (
         (not self.is_ff)
@@ -734,6 +849,7 @@ class _BlockCompiler:
     if self.use_u32:
       raise _Need64Bit()
     self.has_dynamic_array = True
+    self.builder.has_unpromotable_dyn_array = True
     if not isinstance(py_list, list) or len(py_list) == 0:
       raise UnsupportedRTL("empty or non-list array")
 
@@ -778,8 +894,332 @@ class _BlockCompiler:
     raise UnsupportedRTL(f"Unsupported array element type: {type(first)}")
 
   # -----------------------------------------------------------------------
-  # Branchless If-Conversion Helper (eliminates unpredictable mux branches!)
+  # Generalized Recursive SSA Branchless If-Conversion (Comb & FF!)
   # -----------------------------------------------------------------------
+
+  def _snapshot_state(self):
+    return (
+        set(self.read_ids), set(self.write_ids),
+        list(self.sig_params), dict(self._sig_param_map),
+        list(self.const_params),
+        dict(self.locals), list(self.declared_locals), set(self.declared_locals_set),
+        self._tmp_counter, self.has_dynamic_array, self.has_wide_or_slice,
+    )
+
+  def _restore_state(self, snap):
+    (self.read_ids, self.write_ids, self.sig_params, self._sig_param_map,
+     self.const_params, self.locals, self.declared_locals, self.declared_locals_set,
+     self._tmp_counter, self.has_dynamic_array, self.has_wide_or_slice) = snap
+    self._ssa_sig_env = None
+    self._ssa_loc_env = None
+    self._speculative_guard = False
+
+  def _run_predicated_region(self, stmts, ff_mode):
+    """Lower `stmts` into straight-line branchless SSA C++ defs + final sig_env."""
+    ctype = "uint32_t" if self.use_u32 else "uint64_t"
+    defs = []
+    sig_env = {}     # oid -> expr_code
+    loc_env = {}     # vname -> (expr_code, nbits)
+    sig_objs = {}    # oid -> Bits obj
+    sig_order = []   # deterministic write order
+
+    def _eval_and_bind_sig(obj, code_str):
+      nb = obj.nbits
+      if self.use_u32 and nb > 32:
+        raise _Need64Bit()
+      if nb > 64:
+        raise _AbortPredication()
+      oid = id(obj)
+      if oid not in sig_objs:
+        sig_objs[oid] = obj
+        sig_order.append(oid)
+      if (self.use_u32 and nb == 32) or (not self.use_u32 and nb == 64):
+        rhs_s = code_str
+      else:
+        rhs_s = f"({code_str}) & {_mask_lit(nb, self.use_u32)}"
+      t = self._new_tmp()
+      defs.append(f"const {ctype} {t} = {rhs_s};")
+      return t
+
+    def _walk(slist, cur_sig, cur_loc):
+      self._ssa_sig_env = cur_sig
+      self._ssa_loc_env = cur_loc
+      for st in slist:
+        if isinstance(st, ast.Pass):
+          continue
+        if isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant) and isinstance(st.value.value, str):
+          continue
+        if isinstance(st, ast.Assign):
+          if len(st.targets) != 1 or not isinstance(st.targets[0], ast.Name):
+            raise _AbortPredication()
+          vname = st.targets[0].id
+          rhs = self._compile_expr(st.value)
+          if rhs.is_wide_slot or rhs.struct_leaves is not None:
+            raise _AbortPredication()
+          if self.use_u32 and rhs.nbits is not None and rhs.nbits > 32:
+            raise _Need64Bit()
+          t = self._new_tmp()
+          if rhs.nbits is not None and not ((self.use_u32 and rhs.nbits == 32) or (not self.use_u32 and rhs.nbits == 64)):
+            defs.append(f"const {ctype} {t} = ({rhs.code}) & {_mask_lit(rhs.nbits, self.use_u32)};")
+          else:
+            defs.append(f"const {ctype} {t} = {rhs.code};")
+          cur_loc[vname] = (t, rhs.nbits)
+          continue
+        if isinstance(st, ast.AugAssign):
+          is_nb = isinstance(st.op, ast.LShift)
+          is_b  = isinstance(st.op, ast.MatMult)
+          if (ff_mode and not is_nb) or (not ff_mode and not is_b):
+            raise _AbortPredication()
+          ok, tgt = self._try_resolve_py_obj(st.target)
+          if not ok:
+            # Handle small constant-size (1..4) Bits / BitStruct array writes
+            # (e.g., 2-entry Queue RegisterFile) branchlessly in SSA!
+            if isinstance(st.target, ast.Subscript):
+              ok_b, base = self._try_resolve_py_obj(st.target.value)
+              if ok_b and isinstance(base, list) and 1 <= len(base) <= 4:
+                idx_expr = self._compile_expr(st.target.slice)
+                if idx_expr.is_wide_slot or idx_expr.struct_leaves is not None:
+                  raise _AbortPredication()
+                itmp = self._new_tmp()
+                defs.append(f"const {ctype} {itmp} = {idx_expr.code};")
+                if all(isinstance(x, self.CppBitsCls) and x.nbits <= 64 for x in base):
+                  nb = base[0].nbits
+                  if not all(x.nbits == nb for x in base):
+                    raise _AbortPredication()
+                  if self.use_u32 and nb > 32:
+                    raise _Need64Bit()
+                  rhs = self._compile_expr(st.value, expected_nbits=nb)
+                  if rhs.is_wide_slot or rhs.struct_leaves is not None:
+                    raise _AbortPredication()
+                  vtmp = self._new_tmp()
+                  defs.append(f"const {ctype} {vtmp} = {rhs.code};")
+                  for k, dst_b in enumerate(base):
+                    oid = id(dst_b)
+                    prev = cur_sig.get(oid)
+                    if prev is None:
+                      pidx = self._intern_param(dst_b)
+                      self.read_ids.add(oid)
+                      prev = f"@@R:{pidx}@@"
+                    cur_sig[oid] = _eval_and_bind_sig(
+                        dst_b, f"((({itmp}) == {_int_lit(k, self.use_u32)}) ? ({vtmp}) : ({prev}))"
+                    )
+                  continue
+                if all(is_bitstruct_inst(x) for x in base):
+                  all_dst = [_flatten_bitstruct_leaves(x, self.CppBitsCls) for x in base]
+                  nf = len(all_dst[0])
+                  if not all(len(r) == nf for r in all_dst):
+                    raise _AbortPredication()
+                  if any(lf.nbits > 64 for r in all_dst for lf in r):
+                    raise _AbortPredication()
+                  if self.use_u32 and any(lf.nbits > 32 for r in all_dst for lf in r):
+                    raise _Need64Bit()
+                  rhs = self._compile_expr(st.value)
+                  if rhs.struct_leaves is None or len(rhs.struct_leaves) != nf:
+                    raise _AbortPredication()
+                  rhs_tmps = []
+                  for src_lf in rhs.struct_leaves:
+                    kind = src_lf[0]
+                    if kind == "param":
+                      cs = f"@@R:{src_lf[1]}@@"
+                    elif kind == "const_u64":
+                      cs = _int_lit(src_lf[1], self.use_u32)
+                    elif kind == "expr":
+                      cs = src_lf[1]
+                    else:
+                      raise _AbortPredication()
+                    vt = self._new_tmp()
+                    defs.append(f"const {ctype} {vt} = {cs};")
+                    rhs_tmps.append(vt)
+                  for k, row in enumerate(all_dst):
+                    for dst_b, vt in zip(row, rhs_tmps):
+                      oid = id(dst_b)
+                      prev = cur_sig.get(oid)
+                      if prev is None:
+                        pidx = self._intern_param(dst_b)
+                        self.read_ids.add(oid)
+                        prev = f"@@R:{pidx}@@"
+                      cur_sig[oid] = _eval_and_bind_sig(
+                          dst_b, f"((({itmp}) == {_int_lit(k, self.use_u32)}) ? ({vt}) : ({prev}))"
+                      )
+                  continue
+            raise _AbortPredication()
+          if isinstance(tgt, self.CppBitsCls):
+            if tgt.nbits > 64:
+              raise _AbortPredication()
+            if self.use_u32 and tgt.nbits > 32:
+              raise _Need64Bit()
+            rhs = self._compile_expr(st.value, expected_nbits=tgt.nbits)
+            if rhs.is_wide_slot or rhs.struct_leaves is not None:
+              raise _AbortPredication()
+            cur_sig[id(tgt)] = _eval_and_bind_sig(tgt, rhs.code)
+            continue
+          if is_bitstruct_inst(tgt):
+            dst_leaves = _flatten_bitstruct_leaves(tgt, self.CppBitsCls)
+            rhs = self._compile_expr(st.value)
+            if rhs.struct_leaves is None or len(rhs.struct_leaves) != len(dst_leaves):
+              raise _AbortPredication()
+            for dst_b, src_lf in zip(dst_leaves, rhs.struct_leaves):
+              kind = src_lf[0]
+              if kind == "param":
+                code_s = f"@@R:{src_lf[1]}@@"
+              elif kind == "const_u64":
+                code_s = _int_lit(src_lf[1], self.use_u32)
+              elif kind == "expr":
+                code_s = src_lf[1]
+              else:
+                raise _AbortPredication()
+              cur_sig[id(dst_b)] = _eval_and_bind_sig(dst_b, code_s)
+            continue
+          raise _AbortPredication()
+        if isinstance(st, ast.If):
+          cond_s = self._compile_bool_expr(st.test)
+          ctmp = self._new_tmp()
+          defs.append(f"const bool {ctmp} = {cond_s};")
+          t_sig, t_loc = dict(cur_sig), dict(cur_loc)
+          e_sig, e_loc = dict(cur_sig), dict(cur_loc)
+          _walk(st.body, t_sig, t_loc)
+          if st.orelse:
+            _walk(st.orelse, e_sig, e_loc)
+          self._ssa_sig_env = cur_sig
+          self._ssa_loc_env = cur_loc
+          for oid in list(dict.fromkeys(list(t_sig.keys()) + list(e_sig.keys()))):
+            tv = t_sig.get(oid)
+            ev = e_sig.get(oid)
+            if tv == ev:
+              if tv is not None:
+                cur_sig[oid] = tv
+              continue
+            obj = sig_objs[oid]
+            pidx = self._intern_param(obj)
+            if tv is None:
+              self.read_ids.add(oid)
+              tv = f"@@R:{pidx}@@"
+            if ev is None:
+              self.read_ids.add(oid)
+              ev = f"@@R:{pidx}@@"
+            mt = self._new_tmp()
+            defs.append(f"const {ctype} {mt} = ({ctmp} ? ({tv}) : ({ev}));")
+            cur_sig[oid] = mt
+          for vname in list(dict.fromkeys(list(t_loc.keys()) + list(e_loc.keys()))):
+            tv = t_loc.get(vname)
+            ev = e_loc.get(vname)
+            if tv == ev:
+              if tv is not None:
+                cur_loc[vname] = tv
+              continue
+            t_code = tv[0] if tv is not None else _int_lit(0, self.use_u32)
+            e_code = ev[0] if ev is not None else _int_lit(0, self.use_u32)
+            nb = tv[1] if (tv is not None and tv[1] is not None) else (ev[1] if ev is not None else None)
+            mt = self._new_tmp()
+            defs.append(f"const {ctype} {mt} = ({ctmp} ? ({t_code}) : ({e_code}));")
+            cur_loc[vname] = (mt, nb)
+          continue
+        if isinstance(st, ast.For):
+          if st.orelse or not isinstance(st.target, ast.Name):
+            raise _AbortPredication()
+          if not (isinstance(st.iter, ast.Call) and isinstance(st.iter.func, ast.Name)
+                  and st.iter.func.id == "range" and len(st.iter.args) == 1 and not st.iter.keywords):
+            raise _AbortPredication()
+          ok_s, stop = self._try_resolve_const_int(st.iter.args[0])
+          if not ok_s or stop < 0 or stop > 8:
+            raise _AbortPredication()
+          vname = st.target.id
+          old_c = self.const_locals.get(vname, ("__NONE__",))
+          try:
+            for iv in range(stop):
+              self.const_locals[vname] = iv
+              _walk(st.body, cur_sig, cur_loc)
+          finally:
+            if old_c == ("__NONE__",):
+              self.const_locals.pop(vname, None)
+            else:
+              self.const_locals[vname] = old_c
+          continue
+        raise _AbortPredication()
+
+    self._speculative_guard = True
+    try:
+      _walk(stmts, sig_env, loc_env)
+    finally:
+      self._ssa_sig_env = None
+      self._ssa_loc_env = None
+      self._speculative_guard = False
+    return defs, sig_env, sig_objs, sig_order
+
+  def _try_compile_predicated_block(self, stmts):
+    if not any(isinstance(s, (ast.If, ast.For)) for s in stmts):
+      return None
+    snap = self._snapshot_state()
+    try:
+      defs, sig_env, sig_objs, sig_order = self._run_predicated_region(stmts, ff_mode=self.is_ff)
+    except _AbortPredication:
+      self._restore_state(snap)
+      return None
+    except _Need64Bit:
+      self._restore_state(snap)
+      raise
+    except UnsupportedRTL:
+      self._restore_state(snap)
+      return None
+
+    tag = "N" if self.is_ff else "W"
+    lines = list(defs)
+    uncond_ff = set()
+    for oid in sig_order:
+      obj = sig_objs[oid]
+      pidx = self._intern_param(obj)
+      self.write_ids.add(oid)
+      if self.is_ff:
+        uncond_ff.add(oid)
+      lines.append(f"@@{tag}:{pidx}@@ = {sig_env[oid]};")
+    return lines, uncond_ff
+
+  def _try_compile_predicated_reset_ff(self, then_stmts, else_stmts):
+    has_inner_if = any(isinstance(s, ast.If) for s in then_stmts) or any(
+        isinstance(s, ast.If) for s in (else_stmts or [])
+    )
+    snap = self._snapshot_state()
+    try:
+      t_defs, t_env, t_objs, t_ord = self._run_predicated_region(then_stmts, ff_mode=True)
+      if else_stmts:
+        e_defs, e_env, e_objs, e_ord = self._run_predicated_region(else_stmts, ff_mode=True)
+      else:
+        e_defs, e_env, e_objs, e_ord = [], {}, {}, []
+    except _AbortPredication:
+      self._restore_state(snap)
+      return None
+    except _Need64Bit:
+      self._restore_state(snap)
+      raise
+    except UnsupportedRTL:
+      self._restore_state(snap)
+      return None
+
+    if not has_inner_if and set(t_ord) == set(e_ord):
+      self._restore_state(snap)
+      return None
+
+    all_objs = {**t_objs, **e_objs}
+    all_ord = list(dict.fromkeys(t_ord + e_ord))
+    t_lines = list(t_defs)
+    e_lines = list(e_defs)
+    uncond_ff = set()
+    for oid in all_ord:
+      obj = all_objs[oid]
+      pidx = self._intern_param(obj)
+      self.write_ids.add(oid)
+      uncond_ff.add(oid)
+      if oid in t_env:
+        t_lines.append(f"@@N:{pidx}@@ = {t_env[oid]};")
+      else:
+        self.read_ids.add(oid)
+        t_lines.append(f"@@N:{pidx}@@ = @@R:{pidx}@@;")
+      if oid in e_env:
+        e_lines.append(f"@@N:{pidx}@@ = {e_env[oid]};")
+      else:
+        self.read_ids.add(oid)
+        e_lines.append(f"@@N:{pidx}@@ = @@R:{pidx}@@;")
+    return t_lines, e_lines, uncond_ff
 
   def _try_compile_branchless_if(self, stmt: ast.If):
     """If `not is_ff` and both `body` and `orelse` are pure scalar `@=`
@@ -1034,6 +1474,25 @@ class _BlockCompiler:
       ok_base, base = self._try_resolve_py_obj(target.value)
       if ok_base:
         if isinstance(base, list):
+          if self._speculative_guard:
+            raise _AbortPredication()
+          if len(base) > 0 and all(isinstance(x, self.CppBitsCls) and x.nbits <= 32 for x in base):
+            nb = base[0].nbits
+            if all(x.nbits == nb for x in base):
+              self.has_dynamic_array = True
+              for x in base:
+                self.write_ids.add(id(x))
+              aid = self.builder.intern_scalar_dyn_array(
+                  base, nb, self.blk, self.is_ff, is_write=True, non_blocking=non_blocking
+              )
+              idx_expr = self._compile_expr(target.slice)
+              if idx_expr.is_wide_slot or idx_expr.struct_leaves is not None:
+                raise UnsupportedRTL("non-scalar array index")
+              rhs = self._compile_expr(value_node, expected_nbits=nb)
+              if rhs.is_wide_slot or rhs.struct_leaves is not None:
+                raise UnsupportedRTL("non-scalar array store RHS")
+              fn = f"_dyn_wn_{aid}" if non_blocking else f"_dyn_w_{aid}"
+              return [f"{fn}(C32, S, static_cast<uint32_t>({idx_expr.code}), static_cast<uint32_t>({rhs.code}));"], set()
           arr = self._register_signal_array(base)
           idx_expr = self._compile_expr(target.slice)
           if idx_expr.is_wide_slot or idx_expr.struct_leaves is not None:
@@ -1211,6 +1670,10 @@ class _BlockCompiler:
         return _Expr(_int_lit(v, u32), None)
       raise UnsupportedRTL(f"unsupported constant: {type(node.value)}")
 
+    if isinstance(node, ast.Name) and self._ssa_loc_env is not None and node.id in self._ssa_loc_env:
+      code_s, nb = self._ssa_loc_env[node.id]
+      return _Expr(code_s, nb)
+
     if isinstance(node, ast.Name) and node.id in self.locals:
       nb = self.locals[node.id]
       if nb is None:
@@ -1221,6 +1684,8 @@ class _BlockCompiler:
     if ok:
       if isinstance(py_obj, self.CppBitsCls):
         if id(py_obj) in self.builder._live_signal_ids or isinstance(node, (ast.Attribute, ast.Subscript)):
+          if (not self.is_ff) and self._ssa_sig_env is not None and id(py_obj) in self._ssa_sig_env:
+            return _Expr(self._ssa_sig_env[id(py_obj)], py_obj.nbits)
           self.read_ids.add(id(py_obj))
           if py_obj.nbits <= 64:
             pidx = self._intern_param(py_obj)
@@ -1417,6 +1882,38 @@ class _BlockCompiler:
               ex = f"((({ic}) & {m2}) ? ({hi_p}) : ({lo_p}))"
             s_leaves.append(("expr", ex, nb))
           return _Expr(struct_leaves=s_leaves)
+      if self._speculative_guard:
+        raise _AbortPredication()
+      # Constant-driven ROM array folding (e.g., 128-word instruction ROM shared across cores!)
+      if (len(base) > 4 and self.builder.const_sig_vals
+          and all(isinstance(x, self.CppBitsCls) and x.nbits <= 32 and id(x) in self.builder.const_sig_vals for x in base)):
+        nb = base[0].nbits
+        if all(x.nbits == nb for x in base):
+          idx_expr = self._compile_expr(node.slice)
+          if idx_expr.is_wide_slot or idx_expr.struct_leaves is not None:
+            raise UnsupportedRTL("non-scalar list index")
+          rom_vals = tuple(self.builder.const_sig_vals[id(x)] for x in base)
+          rom_name = self.builder.intern_const_rom(rom_vals)
+          n = len(base)
+          ic = f"static_cast<uint32_t>({idx_expr.code})"
+          idx_e = f"({ic} & {n - 1}U)" if ((n & (n - 1)) == 0) else f"({ic} < {n}U ? {ic} : 0U)"
+          code_s = f"{rom_name}[{idx_e}]" if u32 else f"static_cast<uint64_t>({rom_name}[{idx_e}])"
+          return _Expr(code_s, nb)
+      # Deduplicated <=32b scalar dynamic array read (candidate for in-place C32 slab!)
+      if len(base) > 4 and all(isinstance(x, self.CppBitsCls) and x.nbits <= 32 for x in base):
+        nb = base[0].nbits
+        if all(x.nbits == nb for x in base):
+          self.has_dynamic_array = True
+          for x in base:
+            self.read_ids.add(id(x))
+          aid = self.builder.intern_scalar_dyn_array(
+              base, nb, self.blk, self.is_ff, is_write=False
+          )
+          idx_expr = self._compile_expr(node.slice)
+          if idx_expr.is_wide_slot or idx_expr.struct_leaves is not None:
+            raise UnsupportedRTL("non-scalar list index")
+          call_s = f"_dyn_r_{aid}(C32, S, static_cast<uint32_t>({idx_expr.code}))"
+          return _Expr(call_s if u32 else f"static_cast<uint64_t>({call_s})", nb)
       arr = self._register_signal_array(base)
       idx_expr = self._compile_expr(node.slice)
       if idx_expr.is_wide_slot or idx_expr.struct_leaves is not None:
@@ -1497,8 +1994,12 @@ class _BlockCompiler:
     if isinstance(op, ast.Mult):
       return _Expr(f"(({l.code}) * ({r.code}))" if no_mask else f"((({l.code}) * ({r.code})) & {mask})", nb)
     if isinstance(op, ast.FloorDiv):
+      if self._speculative_guard:
+        raise _AbortPredication()
       return _Expr(f"(({l.code}) / ({r.code}))" if no_mask else f"((({l.code}) / ({r.code})) & {mask})", nb)
     if isinstance(op, ast.Mod):
+      if self._speculative_guard:
+        raise _AbortPredication()
       return _Expr(f"(({l.code}) % ({r.code}))" if no_mask else f"((({l.code}) % ({r.code})) & {mask})", nb)
     if isinstance(op, ast.BitAnd):
       return _Expr(f"(({l.code}) & ({r.code}))", nb)

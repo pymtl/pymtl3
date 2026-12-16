@@ -186,16 +186,14 @@ inline uint64_t rshift_u64(uint64_t v, uint64_t shamt) noexcept {
     return v >> shamt;
 }
 
-// Safe 32-bit left/right shifts (for uint32_t arena kernels)
+// Safe 32-bit left/right shifts (branchless for Clang NEON/AVX2 auto-vectorization)
 inline uint32_t lshift_u32(uint32_t v, uint32_t shamt, uint32_t nbits) noexcept {
-    if (shamt >= nbits) return 0U;
     uint32_t m = (nbits >= 32) ? ~uint32_t(0) : ((uint32_t(1) << nbits) - 1U);
-    return (v << shamt) & m;
+    return (shamt < nbits) ? ((v << (shamt & 31U)) & m) : 0U;
 }
 
 inline uint32_t rshift_u32(uint32_t v, uint32_t shamt) noexcept {
-    if (shamt >= 32) return 0U;
-    return v >> shamt;
+    return (shamt < 32U) ? (v >> (shamt & 31U)) : 0U;
 }
 
 // Reduce operations on <= 64-bit values

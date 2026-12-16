@@ -613,11 +613,172 @@ def test_small_mux_sext_and_dyn_array_observer_soundness():
 
 def test_multicore_riscv_4core_parity():
   from benchmarks.multicore_riscv import MultiCoreRiscvTop
-  ref = MultiCoreRiscvTop( 4 ); ref.elaborate(); ref.apply( DefaultPassGroup() ); ref.sim_reset()
-  dut = MultiCoreRiscvTop( 4 ); dut.elaborate(); dut.apply( RustCompiledPassGroup() ); dut.sim_reset()
-  for _ in range( 500 ):
+  for nc in ( 1, 2, 4 ):
+    ref = MultiCoreRiscvTop( nc ); ref.elaborate(); ref.apply( DefaultPassGroup() ); ref.sim_reset()
+    dut = MultiCoreRiscvTop( nc ); dut.elaborate(); dut.apply( RustCompiledPassGroup() ); dut.sim_reset()
+    for _ in range( 300 ):
+      ref.sim_tick()
+    dut.sim_tick_n( 300 )
+    assert int( dut.sig_out ) == int( ref.sig_out )
+    assert int( dut.total_commits ) == int( ref.total_commits )
+    assert dut._sim.rust_stats["ping_pong_safe"] is True
+    if nc == 4:
+      assert dut._sim.rust_stats["rolled_batches"] >= 80
+    # Verify mid-run sim_reset() works cleanly with hoisted FF guard & C32 slabs
+    ref.sim_reset()
+    dut.sim_reset()
+    for _ in range( 100 ):
+      ref.sim_tick()
+    dut.sim_tick_n( 100 )
+    assert int( dut.sig_out ) == int( ref.sig_out )
+    assert int( dut.total_commits ) == int( ref.total_commits )
+
+
+def test_inplace_c32_slab_soundness_positive_and_negative():
+  # Positive: sparse dynamic FF array in subcomponent with comb-only reads +
+  # RAW-free single-FF read-before-write -> promotes to in-place C32 slab & ping_pong_safe=True
+  class SafeMemCore( Component ):
+    def construct( s ):
+      s.idx = Wire( Bits4 )
+      s.rf  = [ Wire( Bits32 ) for _ in range( 16 ) ]
+      s.ram = [ Wire( Bits32 ) for _ in range( 16 ) ]
+      s.rf_rd = Wire( Bits32 )
+      s.out   = OutPort( Bits32 )
+      @update
+      def up_rd():
+        s.rf_rd @= s.rf[ ( s.idx + 3 ) & 15 ]
+      @update_ff
+      def up_rf():
+        if s.reset:
+          s.idx <<= 0
+        else:
+          s.idx <<= s.idx + 1
+          s.rf[ s.idx ] <<= zext( s.idx, 32 ) * 0x101 + s.rf_rd + 1
+      @update_ff
+      def up_ram():
+        if s.reset:
+          s.out <<= 0
+        else:
+          # Read BEFORE write in same FF block -> RAW-free!
+          old_v = s.ram[ s.idx ]
+          s.out <<= s.out ^ old_v ^ s.rf_rd
+          s.ram[ s.idx ] <<= old_v + s.rf_rd + 7
+
+  class SafeMemTop( Component ):
+    def construct( s ):
+      s.core = SafeMemCore()
+      s.out  = OutPort( Bits32 )
+      s.out //= s.core.out
+
+  ref = SafeMemTop(); ref.apply( DefaultPassGroup() ); ref.sim_reset()
+  dut = SafeMemTop(); dut.apply( RustCompiledPassGroup() ); dut.sim_reset()
+  for _ in range( 80 ):
     ref.sim_tick()
-  dut.sim_tick_n( 500 )
-  assert int( dut.sig_out ) == int( ref.sig_out )
-  assert int( dut.total_commits ) == int( ref.total_commits )
-  assert dut._sim.rust_stats["rolled_batches"] >= 50
+  dut.sim_tick_n( 80 )
+  assert int( dut.out ) == int( ref.out )
+  assert dut._sim.rust_stats["ping_pong_safe"] is True
+
+  # Negative 1: Cross-FF read of dynamic FF array (must NOT promote in-place!)
+  class CrossFfCore( Component ):
+    def construct( s ):
+      s.idx = Wire( Bits4 )
+      s.mem = [ Wire( Bits32 ) for _ in range( 16 ) ]
+      s.out = OutPort( Bits32 )
+      @update_ff
+      def up_w():
+        if s.reset:
+          s.idx <<= 0
+        else:
+          s.idx <<= s.idx + 1
+          s.mem[ s.idx ] <<= zext( s.idx, 32 ) * 17 + 3
+      @update_ff
+      def up_r():
+        if s.reset:
+          s.out <<= 0
+        else:
+          # Reads same index in a DIFFERENT @update_ff: MUST see previous cycle value!
+          s.out <<= s.out ^ s.mem[ s.idx ]
+
+  class CrossFfTop( Component ):
+    def construct( s ):
+      s.core = CrossFfCore()
+      s.out  = OutPort( Bits32 )
+      s.out //= s.core.out
+
+  ref2 = CrossFfTop(); ref2.apply( DefaultPassGroup() ); ref2.sim_reset()
+  dut2 = CrossFfTop(); dut2.apply( RustCompiledPassGroup() ); dut2.sim_reset()
+  for _ in range( 60 ):
+    ref2.sim_tick()
+  dut2.sim_tick_n( 60 )
+  assert int( dut2.out ) == int( ref2.out )
+  assert dut2._sim.rust_stats["ping_pong_safe"] is False
+
+  # Negative 2: Write-before-read (RAW) inside same @update_ff (must NOT promote!)
+  class RawSameFfCore( Component ):
+    def construct( s ):
+      s.idx = Wire( Bits4 )
+      s.mem = [ Wire( Bits32 ) for _ in range( 16 ) ]
+      s.out = OutPort( Bits32 )
+      @update_ff
+      def up_raw():
+        if s.reset:
+          s.idx <<= 0
+          s.out <<= 0
+        else:
+          s.idx <<= s.idx + 1
+          s.mem[ s.idx ] <<= zext( s.idx, 32 ) * 31 + 5
+          # Non-blocking write above must NOT be visible to s.mem[s.idx] read below!
+          s.out <<= s.out ^ s.mem[ s.idx ]
+
+  class RawSameFfTop( Component ):
+    def construct( s ):
+      s.core = RawSameFfCore()
+      s.out  = OutPort( Bits32 )
+      s.out //= s.core.out
+
+  ref3 = RawSameFfTop(); ref3.apply( DefaultPassGroup() ); ref3.sim_reset()
+  dut3 = RawSameFfTop(); dut3.apply( RustCompiledPassGroup() ); dut3.sim_reset()
+  for _ in range( 60 ):
+    ref3.sim_tick()
+  dut3.sim_tick_n( 60 )
+  assert int( dut3.out ) == int( ref3.out )
+  assert dut3._sim.rust_stats["ping_pong_safe"] is False
+
+
+def test_false_bitstruct_scc_decycling_and_true_cycle_soundness():
+  @bitstruct
+  class PairMsg:
+    a: Bits16
+    b: Bits16
+
+  class FalseCycleMod( Component ):
+    def construct( s ):
+      s.in_  = InPort( PairMsg )
+      s.out  = OutPort( PairMsg )
+      s.reg_ = Wire( Bits16 )
+      @update
+      def up_split():
+        s.out.a @= s.reg_ + 1
+        s.out.b @= s.in_.a ^ 0x1234
+      @update_ff
+      def up_ff():
+        if s.reset:
+          s.reg_ <<= 5
+        else:
+          s.reg_ <<= s.in_.b + 3
+
+  class FalseCycleTop( Component ):
+    def construct( s ):
+      s.m = FalseCycleMod()
+      s.m.in_.a //= s.m.out.a
+      s.m.in_.b //= s.m.out.b
+      s.res = OutPort( Bits16 )
+      s.res //= s.m.out.b
+
+  ref = FalseCycleTop(); ref.apply( DefaultPassGroup() ); ref.sim_reset()
+  dut = FalseCycleTop(); dut.apply( RustCompiledPassGroup() ); dut.sim_reset()
+  for _ in range( 40 ):
+    ref.sim_tick()
+  dut.sim_tick_n( 40 )
+  assert int( dut.res ) == int( ref.res )
+  assert dut._sim.rust_stats["ping_pong_safe"] is True

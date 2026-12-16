@@ -42,7 +42,8 @@ REGION_FF64   = 2
 REGION_COMB64 = 3
 REGION_WIDE   = 4
 
-_NAT_RE = re.compile( r"(\d+)" )
+_NAT_RE       = re.compile( r"(\d+)" )
+_IDX_STRIP_RE = re.compile( r"\[\d+\]" )
 
 
 def _natural_key( text ):
@@ -51,121 +52,248 @@ def _natural_key( text ):
 
 
 #-------------------------------------------------------------------------
-# Branchless If-Conversion & IR Analysis Helpers
+# Generalized Recursive SSA Branchless If-Conversion (Comb & FF!)
 #-------------------------------------------------------------------------
 
 def _try_if_convert_stmts( stmts, is_ff ):
-  """Convert pure combinational `if cond: assigns else: assigns` into
-  branchless `("sel", cond, tv, ev)` assignments (and `ite` -> `sel`)."""
-  if is_ff:
+  """Convert arbitrarily nested pure scalar `if/elif/else` trees (including
+  single-branch `if cond: x = v` and conditional `@update_ff` enables like
+  `RegEnRst`/`RegEn`) into branchless SSA `("sel", cond, tv, ev)` chains.
+
+  For `@update_ff` blocks with a top-level `if (reset): reset_body else: run_body`,
+  the outer `if` is preserved for Loop-Invariant Reset Hoisting while both
+  branches are flattened and padded to write the exact same FF set (enabling
+  both 4-wide SIMD and sound zero-copy ping-pong!)."""
+  if not stmts:
     return stmts
 
-  def _conv_expr( e ):
+  # Find highest existing var_id so synthetic SSA temps never collide
+  max_vid = [ -1 ]
+  def _scan_vid_e( e ):
+    if not isinstance( e, tuple ) or not e:
+      return
+    if e[0] == "v":
+      if e[1] > max_vid[0]:
+        max_vid[0] = e[1]
+    else:
+      for ch in e[1:]:
+        if isinstance( ch, tuple ):
+          _scan_vid_e( ch )
+
+  def _scan_vid_s( slist ):
+    for st in slist:
+      t = st[0]
+      if t == "vs":
+        if st[1] > max_vid[0]:
+          max_vid[0] = st[1]
+        _scan_vid_e( st[2] )
+      elif t == "ss":
+        _scan_vid_e( st[4] )
+      elif t == "if":
+        _scan_vid_e( st[1] )
+        _scan_vid_s( st[2] )
+        _scan_vid_s( st[3] )
+      elif t in ( "slc", "sld", "as" ):
+        for ch in st[1:]:
+          if isinstance( ch, tuple ):
+            _scan_vid_e( ch )
+
+  _scan_vid_s( stmts )
+
+  def _new_vid():
+    max_vid[0] += 1
+    return max_vid[0]
+
+  def _is_speculative_safe( e ):
     tag = e[0]
     if tag in ( "c", "v", "s", "slc" ):
-      return e
-    if tag == "a":
-      return ( "a", e[1], e[2], _conv_expr( e[3] ) )
-    if tag == "sld":
-      return ( "sld", e[1], _conv_expr( e[2] ), e[3] )
+      return True
+    if tag in ( "a", "sld" ):
+      return False
     if tag == "un":
-      return ( "un", e[1], _conv_expr( e[2] ), e[3] )
+      return _is_speculative_safe( e[2] )
     if tag == "bin":
-      return ( "bin", e[1], _conv_expr( e[2] ), _conv_expr( e[3] ), e[4] )
+      if e[1] in ( "div", "mod" ):
+        return False
+      return _is_speculative_safe( e[2] ) and _is_speculative_safe( e[3] )
     if tag == "sext":
-      return ( "sext", _conv_expr( e[1] ), e[2], e[3] )
+      return _is_speculative_safe( e[1] )
     if tag in ( "ite", "sel" ):
-      return ( "sel", _conv_expr( e[1] ), _conv_expr( e[2] ), _conv_expr( e[3] ) )
+      return ( _is_speculative_safe( e[1] )
+               and _is_speculative_safe( e[2] )
+               and _is_speculative_safe( e[3] ) )
+    return False
+
+  def _subst_expr( e, env, subst_sigs ):
+    tag = e[0]
+    if tag == "c":
+      return e
+    if tag == "v":
+      key = ( "v", e[1] )
+      return env[key][1] if key in env else e
+    if tag == "s":
+      if subst_sigs:
+        key = ( "s", e[1] )
+        if key in env:
+          return env[key][1]
+      return e
+    if tag == "slc":
+      # Slice of a signal written earlier in the same comb block: shift+mask SSA val
+      if subst_sigs and ( "s", e[1] ) in env:
+        base_e = env[( "s", e[1] )][1]
+        lo, w = e[2], e[3]
+        sh = base_e if lo == 0 else ( "bin", "shr", base_e, ( "c", lo ), 32 )
+        return ( "bin", "and", sh, ( "c", ( 1 << w ) - 1 ), w )
+      return e
+    if tag == "un":
+      return ( "un", e[1], _subst_expr( e[2], env, subst_sigs ), e[3] )
+    if tag == "bin":
+      return (
+        "bin", e[1],
+        _subst_expr( e[2], env, subst_sigs ),
+        _subst_expr( e[3], env, subst_sigs ),
+        e[4],
+      )
+    if tag == "sext":
+      return ( "sext", _subst_expr( e[1], env, subst_sigs ), e[2], e[3] )
+    if tag in ( "ite", "sel" ):
+      return (
+        "sel",
+        _subst_expr( e[1], env, subst_sigs ),
+        _subst_expr( e[2], env, subst_sigs ),
+        _subst_expr( e[3], env, subst_sigs ),
+      )
     return e
 
-  def _expr_keys( e ):
-    keys = set()
-    stack = [ e ]
-    while stack:
-      node = stack.pop()
-      if not isinstance( node, tuple ) or not node:
-        continue
-      et = node[0]
-      if et == "s":
-        keys.add( ( "s", node[1] ) )
-      elif et == "v":
-        keys.add( ( "v", node[1] ) )
-      else:
-        for ch in node[1:]:
-          if isinstance( ch, tuple ):
-            stack.append( ch )
-    return keys
+  def _flatten_region( slist, ff_mode ):
+    """Try to flatten `slist` into pure branchless SSA `(defs, sig_map, sig_order)`.
+    Returns None if any statement is non-scalar, wide, dynamic, or unsafe."""
+    defs = []
+    env  = {}       # key -> (meta, expr)
+    sig_order = []  # deterministic order of written signal slots
+    sig_meta  = {}  # slot -> nbits
 
-  def _is_pure_assign_list( body ):
-    # Returns (order, assigned_map) or None.
-    # Resolves trailing copy-back `("vs", dst_v, ("v", src_v))` generated by
-    # `RustCodegen._compile_if` and verifies zero intra-branch RAW/WAR hazards.
-    assigned = {}
-    order = []
-    for st in body:
-      tag = st[0]
-      if tag == "vs":
-        vid, ex = st[1], _conv_expr( st[2] )
-        if ex[0] == "v" and ( "v", ex[1] ) in assigned:
-          src_key = ( "v", ex[1] )
-          ex = assigned.pop( src_key )[1]
-          order.remove( src_key )
-        key = ( "v", vid )
-        if key in assigned:
-          return None
-        order.append( key )
-        assigned[key] = ( ( "vs", vid ), ex )
-      elif tag == "ss" and not st[2]:
-        slot, _nb, nbits, ex = st[1], st[2], st[3], _conv_expr( st[4] )
-        key = ( "s", slot )
-        if key in assigned:
-          return None
-        order.append( key )
-        assigned[key] = ( ( "ss", slot, False, nbits ), ex )
-      else:
-        return None
-    # Verify no expression reads a target written by another statement in this branch
-    w_keys = set( order )
-    for key in order:
-      r_keys = _expr_keys( assigned[key][1] )
-      if not r_keys.isdisjoint( w_keys - { key } ):
-        return None
-    return order, assigned
+    def _run( st_list, cur_env ):
+      for st in st_list:
+        tag = st[0]
+        if tag == "vs":
+          vid, raw_e = st[1], st[2]
+          if not _is_speculative_safe( raw_e ):
+            return False
+          ex = _subst_expr( raw_e, cur_env, subst_sigs=not ff_mode )
+          nv = _new_vid()
+          defs.append( ( "vs", nv, ex ) )
+          cur_env[( "v", vid )] = ( ( "vs", vid ), ( "v", nv ) )
+        elif tag == "ss":
+          slot, non_blocking, nb, raw_e = st[1], st[2], st[3], st[4]
+          if bool( non_blocking ) != bool( ff_mode ) or nb > 64:
+            return False
+          if not _is_speculative_safe( raw_e ):
+            return False
+          ex = _subst_expr( raw_e, cur_env, subst_sigs=not ff_mode )
+          # Mask to `nb` bits when writing a comb signal that may be read back
+          if not ff_mode and nb < 64 and ex[0] != "c":
+            ex = ( "bin", "and", ex, ( "c", ( 1 << nb ) - 1 ), nb )
+          if ex[0] not in ( "c", "v", "s" ):
+            nv = _new_vid()
+            defs.append( ( "vs", nv, ex ) )
+            ex = ( "v", nv )
+          key = ( "s", slot )
+          if slot not in sig_meta:
+            sig_meta[slot] = nb
+            sig_order.append( slot )
+          cur_env[key] = ( ( "ss", slot, ff_mode, nb ), ex )
+        elif tag == "if":
+          raw_c, tb, eb = st[1], st[2], st[3]
+          if not _is_speculative_safe( raw_c ):
+            return False
+          c_ex = _subst_expr( raw_c, cur_env, subst_sigs=not ff_mode )
+          cvid = _new_vid()
+          defs.append( ( "vs", cvid, c_ex ) )
+          c_ref = ( "v", cvid )
 
-  out = []
-  for st in stmts:
-    tag = st[0]
-    if tag == "vs":
-      out.append( ( "vs", st[1], _conv_expr( st[2] ) ) )
-    elif tag == "ss":
-      out.append( ( "ss", st[1], st[2], st[3], _conv_expr( st[4] ) ) )
-    elif tag == "if":
-      cond = _conv_expr( st[1] )
-      tb, eb = st[2], st[3]
-      tp = _is_pure_assign_list( tb ) if tb else None
-      ep = _is_pure_assign_list( eb ) if eb else None
-      if tp is not None and ep is not None:
-        t_order, t_map = tp
-        e_order, e_map = ep
-        t_keys = set( t_order )
-        e_keys = set( e_order )
-        # Exact target set equality + condition must not read any written target
-        if t_keys == e_keys and len( t_keys ) > 0 and _expr_keys( cond ).isdisjoint( t_keys ):
-          # Emit branchless selects!
-          for key in t_order:
-            meta, tex = t_map[key]
-            _, eex = e_map[key]
-            sel_e = ( "sel", cond, tex, eex )
-            if meta[0] == "vs":
-              out.append( ( "vs", meta[1], sel_e ) )
+          t_env = dict( cur_env )
+          if not _run( tb, t_env ):
+            return False
+          e_env = dict( cur_env )
+          if eb and not _run( eb, e_env ):
+            return False
+
+          all_keys = list( dict.fromkeys( list( t_env.keys() ) + list( e_env.keys() ) ) )
+          for k in all_keys:
+            tv = t_env.get( k )
+            ev = e_env.get( k )
+            if tv == ev:
+              continue
+            if k[0] == "s":
+              slot = k[1]
+              nb = sig_meta[slot]
+              t_ex = tv[1] if tv is not None else ( "s", slot )
+              e_ex = ev[1] if ev is not None else ( "s", slot )
+              if t_ex == e_ex:
+                cur_env[k] = ( ( "ss", slot, ff_mode, nb ), t_ex )
+              else:
+                mv = _new_vid()
+                defs.append( ( "vs", mv, ( "sel", c_ref, t_ex, e_ex ) ) )
+                cur_env[k] = ( ( "ss", slot, ff_mode, nb ), ( "v", mv ) )
             else:
-              out.append( ( "ss", meta[1], meta[2], meta[3], sel_e ) )
-          continue
-      out.append( ( "if", cond, _try_if_convert_stmts( tb, is_ff ),
-                    _try_if_convert_stmts( eb, is_ff ) ) )
-    else:
-      out.append( st )
-  return out
+              t_ex = tv[1] if tv is not None else ( "c", 0 )
+              e_ex = ev[1] if ev is not None else ( "c", 0 )
+              mv = _new_vid()
+              defs.append( ( "vs", mv, ( "sel", c_ref, t_ex, e_ex ) ) )
+              cur_env[k] = ( ( "vs", k[1] ), ( "v", mv ) )
+        else:
+          return False
+      return True
+
+    if not _run( slist, env ):
+      return None
+    return defs, env, sig_order, sig_meta
+
+  def _has_if( slist ):
+    return any( st[0] == "if" for st in slist )
+
+  # For `@update_ff` with a single top-level `if (reset): ... else: ...`,
+  # keep the outer `if` for Loop-Invariant Reset Hoisting, flatten both inner
+  # branches into pure branchless selects, and pad untouched FFs in either
+  # branch with identity `F32O[q] = F32I[q]` so all FFs are unconditionally
+  # written (enabling sound zero-copy ping-pong!).
+  if is_ff and len( stmts ) == 1 and stmts[0][0] == "if" and stmts[0][3]:
+    _, cond_e, tb, eb = stmts[0]
+    if _is_speculative_safe( cond_e ):
+      ft = _flatten_region( tb, ff_mode=True ) if tb else ( [], {}, [], {} )
+      fe = _flatten_region( eb, ff_mode=True ) if eb else ( [], {}, [], {} )
+      if ft is not None and fe is not None:
+        t_defs, t_env, t_ord, t_meta = ft
+        e_defs, e_env, e_ord, e_meta = fe
+        all_slots = list( dict.fromkeys( t_ord + e_ord ) )
+        all_meta  = { **t_meta, **e_meta }
+        # Only rewrite if inner branches actually had `if`s or mismatched FF sets
+        if _has_if( tb ) or _has_if( eb ) or set( t_ord ) != set( e_ord ):
+          new_tb = list( t_defs )
+          for sl in all_slots:
+            ex = t_env[( "s", sl )][1] if ( "s", sl ) in t_env else ( "s", sl )
+            new_tb.append( ( "ss", sl, True, all_meta[sl], ex ) )
+          new_eb = list( e_defs )
+          for sl in all_slots:
+            ex = e_env[( "s", sl )][1] if ( "s", sl ) in e_env else ( "s", sl )
+            new_eb.append( ( "ss", sl, True, all_meta[sl], ex ) )
+          return [ ( "if", cond_e, new_tb, new_eb ) ]
+    return stmts
+
+  # Flat combinational or non-reset `@update_ff` block (e.g. RegEn, comb_D, ALU, ImmGen)
+  if _has_if( stmts ) or any(
+      st[0] in ( "vs", "ss" ) and "ite" in str( st ) for st in stmts
+  ):
+    res = _flatten_region( stmts, ff_mode=is_ff )
+    if res is not None:
+      defs, env, sig_order, sig_meta = res
+      out = list( defs )
+      for sl in sig_order:
+        out.append( ( "ss", sl, is_ff, sig_meta[sl], env[( "s", sl )][1] ) )
+      return out
+
+  return stmts
 
 
 def _collect_ir_rw( stmts, signal_list, tables=None ):
@@ -205,6 +333,10 @@ def _collect_ir_rw( stmts, signal_list, tables=None ):
       has_dyn_arr = True
       _add_table_ids( e[1], read_ids )
       _walk_e( e[3] )
+    elif tag == "rom":
+      _walk_e( e[3] )
+    elif tag == "c32r":
+      _walk_e( e[3] )
     elif tag == "un":
       _walk_e( e[2] )
     elif tag == "bin":
@@ -237,6 +369,9 @@ def _collect_ir_rw( stmts, signal_list, tables=None ):
         _add_table_ids( st[1], write_ids )
         _walk_e( st[3] )
         _walk_e( st[6] )
+      elif tag == "c32w":
+        _walk_e( st[4] )
+        _walk_e( st[5] )
       elif tag == "slc":
         obj = signal_list[ st[1] ]
         write_ids.add( id( obj ) )
@@ -309,16 +444,17 @@ def _collect_ir_rw( stmts, signal_list, tables=None ):
 class RustBlockIR:
   """Analyzed + optionally rollable representation of one compiled block."""
   __slots__ = (
-    "blk", "is_ff", "stmts", "read_ids", "write_ids", "uncond_ff_write_ids",
+    "blk", "is_ff", "raw_stmts", "stmts", "read_ids", "write_ids", "uncond_ff_write_ids",
     "has_dynamic_array", "has_wide", "rollable", "template_sig",
     "rolled_stmts", "sig_params", "const_params", "top_if_info",
     "is_pure_comb_assigns", "pure_comb_writes",
   )
 
-  def __init__( s, blk, is_ff, stmts, signal_list, flip_ids, tables=None ):
-    s.blk   = blk
-    s.is_ff = is_ff
-    s.stmts = _try_if_convert_stmts( stmts, is_ff )
+  def __init__( s, blk, is_ff, stmts, signal_list, flip_ids, tables=None, split_tag=None ):
+    s.blk       = blk
+    s.is_ff     = is_ff
+    s.raw_stmts = stmts if split_tag is None else None
+    s.stmts     = _try_if_convert_stmts( stmts, is_ff )
 
     (
       s.read_ids, s.write_ids, s.uncond_ff_write_ids,
@@ -335,9 +471,9 @@ class RustBlockIR:
     s.pure_comb_writes     = []  # list of pidx written by comb block
 
     if not s.has_dynamic_array and not s.has_wide:
-      s._try_parameterize( signal_list, flip_ids )
+      s._try_parameterize( signal_list, flip_ids, split_tag=split_tag )
 
-  def _try_parameterize( s, signal_list, flip_ids ):
+  def _try_parameterize( s, signal_list, flip_ids, split_tag=None ):
     sig_params   = []
     sig_map      = {}
     const_params = []
@@ -462,6 +598,9 @@ class RustBlockIR:
         if code_obj is not None else bname
       )
 
+    if split_tag is not None:
+      code_id = ( code_id, split_tag )
+
     s.rollable     = True
     s.rolled_stmts = rstmts
     s.sig_params   = sig_params
@@ -526,6 +665,234 @@ class RolledBatch:
       s.uncond_ff_write_ids.update( b.uncond_ff_write_ids )
 
 
+def _split_straight_line_rust_block( bir, signal_list, flip_ids ):
+  """Split a pure straight-line combinational `RustBlockIR` (only `vs` + `ss`)
+  writing >= 2 distinct signals into per-output atomic `RustBlockIR` slices
+  for leaf-signal/statement-level SCC de-cycling."""
+  if bir.is_ff or bir.has_dynamic_array or bir.has_wide:
+    return [ bir ]
+  if not all( st[0] in ( "vs", "ss" ) for st in bir.stmts ):
+    return [ bir ]
+  ss_stmts = [ st for st in bir.stmts if st[0] == "ss" and not st[2] ]
+  if len( ss_stmts ) < 2:
+    return [ bir ]
+  # Require distinct written slots & no intra-block read of a written slot
+  w_slots = [ st[1] for st in ss_stmts ]
+  if len( w_slots ) != len( set( w_slots ) ):
+    return [ bir ]
+  w_set = set( w_slots )
+  vs_map = {}
+  vs_order = []
+  for st in bir.stmts:
+    if st[0] == "vs":
+      if st[1] in vs_map:
+        return [ bir ]
+      vs_map[st[1]] = st
+      vs_order.append( st[1] )
+
+  def _expr_refs( e ):
+    vids, slots = set(), set()
+    stack = [ e ]
+    while stack:
+      nd = stack.pop()
+      if not isinstance( nd, tuple ) or not nd:
+        continue
+      if nd[0] == "v":
+        vids.add( nd[1] )
+      elif nd[0] in ( "s", "slc" ):
+        slots.add( nd[1] )
+      else:
+        for ch in nd[1:]:
+          if isinstance( ch, tuple ):
+            stack.append( ch )
+    return vids, slots
+
+  # Ensure no expression reads a slot written in the same block (already SSA-substituted)
+  for st in bir.stmts:
+    ex = st[2] if st[0] == "vs" else st[4]
+    _, sls = _expr_refs( ex )
+    if not sls.isdisjoint( w_set ):
+      return [ bir ]
+
+  pieces = []
+  for sidx, sst in enumerate( ss_stmts ):
+    needed_v, _ = _expr_refs( sst[4] )
+    work = list( needed_v )
+    while work:
+      vid = work.pop()
+      vst = vs_map.get( vid )
+      if vst is not None:
+        nv, _ = _expr_refs( vst[2] )
+        for x in nv:
+          if x not in needed_v:
+            needed_v.add( x )
+            work.append( x )
+    sub_stmts = [ vs_map[v] for v in vs_order if v in needed_v ]
+    sub_stmts.append( sst )
+    pieces.append(
+      RustBlockIR( bir.blk, False, sub_stmts, signal_list, flip_ids, split_tag=sidx )
+    )
+  return pieces
+
+
+def decycle_and_group_sccs( up_p1, signal_list, flip_ids, top=None ):
+  """Dissolve false module/BitStruct-level `native_scc` tokens that are
+  acyclic at the leaf-signal/statement level, then template-group consecutive
+  dissolved SCCs via Kahn's algorithm so replicated cores' blocks roll into
+  SIMD loops. Also coalesces consecutive `net` tokens."""
+  def _tok_rw( tok ):
+    if tok[0] == "block_ir":
+      return tok[1].read_ids, tok[1].write_ids
+    # net
+    r = { id( e[0] ) for e in tok[1] if e[0] is not None }
+    w = { id( e[2] ) for e in tok[1] }
+    return r, w
+
+  def _try_decycle_one( sub_p1 ):
+    tasks = []
+    for st in sub_p1:
+      if st[0] == "block_ir":
+        for piece in _split_straight_line_rust_block( st[1], signal_list, flip_ids ):
+          tasks.append( ( "block_ir", piece ) )
+      elif st[0] == "net":
+        for entry in st[1]:
+          tasks.append( ( "net", [ entry ] ) )
+      else:
+        return None
+    n = len( tasks )
+    rws = [ _tok_rw( t ) for t in tasks ]
+    adj = [ set() for _ in range( n ) ]
+    indeg = [ 0 ] * n
+    for i in range( n ):
+      ri, wi = rws[i]
+      for j in range( n ):
+        if i == j:
+          continue
+        rj, wj = rws[j]
+        # True RAW dependency i -> j
+        if not wi.isdisjoint( rj ):
+          if j not in adj[i]:
+            adj[i].add( j )
+            indeg[j] += 1
+        # Preserve original order for WAW
+        elif i < j and not wi.isdisjoint( wj ):
+          if j not in adj[i]:
+            adj[i].add( j )
+            indeg[j] += 1
+    q = [ i for i in range( n ) if indeg[i] == 0 ]
+    order = []
+    while q:
+      u = q.pop( 0 )
+      order.append( tasks[u] )
+      for v in sorted( adj[u] ):
+        indeg[v] -= 1
+        if indeg[v] == 0:
+          q.append( v )
+    if len( order ) == n:
+      return order
+    return None
+
+  def _group_dissolved_run( tasks ):
+    n = len( tasks )
+    if n <= 1:
+      return tasks
+    rws = [ _tok_rw( t ) for t in tasks ]
+    writers_of = defaultdict( list )
+    for idx, ( _r, w ) in enumerate( rws ):
+      for oid in w:
+        writers_of[oid].append( idx )
+    adj = [ set() for _ in range( n ) ]
+    indeg = [ 0 ] * n
+    # Build exact DAG over dissolved tasks (RAW + WAR/WAW order preservation)
+    for idx, ( r, w ) in enumerate( rws ):
+      for oid in r:
+        for u in writers_of.get( oid, () ):
+          if u != idx:
+            if idx not in adj[u]:
+              adj[u].add( idx )
+              indeg[idx] += 1
+      for oid in w:
+        for u in writers_of.get( oid, () ):
+          if u < idx:
+            if idx not in adj[u]:
+              adj[u].add( idx )
+              indeg[idx] += 1
+
+    def _bucket_key( t ):
+      if t[0] == "net":
+        return ( 0, "net", "" )
+      ir = t[1]
+      rpath = ""
+      if top is not None:
+        try:
+          rpath = _IDX_STRIP_RE.sub( "[*]", repr( top.get_update_block_host_component( ir.blk ) ) )
+        except Exception:
+          pass
+      return ( 1, ir.template_sig if ir.rollable else id( ir ), rpath )
+
+    def _nat( t ):
+      if t[0] == "net":
+        return ()
+      ir = t[1]
+      bname = getattr( ir.blk, "__name__", "" )
+      if top is not None:
+        try:
+          return ( _natural_key( repr( top.get_update_block_host_component( ir.blk ) ) ), _natural_key( bname ) )
+        except Exception:
+          pass
+      return ( (), _natural_key( bname ) )
+
+    bkeys = [ _bucket_key( t ) for t in tasks ]
+    nats  = [ _nat( t ) for t in tasks ]
+    buckets = {}
+    for i in range( n ):
+      if indeg[i] == 0:
+        buckets.setdefault( bkeys[i], [] ).append( i )
+    net_k = ( 0, "net", "" )
+    out = []
+    while buckets:
+      if net_k in buckets:
+        ck = net_k
+      else:
+        ck = max( buckets.keys(), key=lambda k: ( len( buckets[k] ), -buckets[k][0] ) )
+      idxs = buckets.pop( ck )
+      idxs.sort( key=lambda i: nats[i] )
+      for u in idxs:
+        out.append( tasks[u] )
+        for v in adj[u]:
+          indeg[v] -= 1
+          if indeg[v] == 0:
+            buckets.setdefault( bkeys[v], [] ).append( v )
+    return out if len( out ) == n else tasks
+
+  # Pass 1: dissolve acyclic SCCs and template-group consecutive dissolved runs
+  raw_out = []
+  dissolved_buf = []
+  def _flush_dissolved():
+    if dissolved_buf:
+      raw_out.extend( _group_dissolved_run( dissolved_buf ) )
+      dissolved_buf.clear()
+
+  for tok in up_p1:
+    if tok[0] == "native_scc":
+      dec = _try_decycle_one( tok[1] )
+      if dec is not None:
+        dissolved_buf.extend( dec )
+        continue
+    _flush_dissolved()
+    raw_out.append( tok )
+  _flush_dissolved()
+
+  # Pass 2: coalesce consecutive `net` tokens into single merged `net` tokens
+  merged = []
+  for tok in raw_out:
+    if tok[0] == "net" and merged and merged[-1][0] == "net":
+      merged[-1] = ( "net", merged[-1][1] + tok[1] )
+    else:
+      merged.append( tok )
+  return merged
+
+
 def discover_rolled_batches( token_list, is_ff, batch_counter_start=0,
                              min_batch=4, top=None ):
   """Group consecutive homogeneous `('block_ir', RustBlockIR)` tokens into
@@ -548,6 +915,14 @@ def discover_rolled_batches( token_list, is_ff, batch_counter_start=0,
         pass
     return ( (), _natural_key( bname ) )
 
+  def _role_key( ir ):
+    if top is not None:
+      try:
+        return _IDX_STRIP_RE.sub( "[*]", repr( top.get_update_block_host_component( ir.blk ) ) )
+      except Exception:
+        pass
+    return ""
+
   while i < n:
     tok = token_list[i]
     if tok[0] != "block_ir" or not tok[1].rollable:
@@ -556,6 +931,7 @@ def discover_rolled_batches( token_list, is_ff, batch_counter_start=0,
       continue
 
     sig0 = tok[1].template_sig
+    role0 = _role_key( tok[1] )
     run = [ tok[1] ]
     run_reads = set( tok[1].read_ids )
     run_writes = set( tok[1].write_ids )
@@ -565,7 +941,7 @@ def discover_rolled_batches( token_list, is_ff, batch_counter_start=0,
       if ntok[0] != "block_ir" or not ntok[1].rollable:
         break
       nir = ntok[1]
-      if nir.template_sig != sig0:
+      if nir.template_sig != sig0 or _role_key( nir ) != role0:
         break
       if not is_ff:
         # Combinational blocks in one rolled loop must be independent
@@ -842,6 +1218,19 @@ class RustArenaLayout:
       s._place( b )
     for b in all_signals:
       s._place( b )
+
+  def place_contiguous_comb32_slab( s, objs ):
+    """Allocate `objs` (all <=32-bit, NOT in flip_ids) contiguously inside C32
+    starting on a 64B cache-line boundary, returning the base index."""
+    s._pad_comb32_to_cacheline()
+    base = len( s.comb32_objs )
+    for o in objs:
+      oid = id( o )
+      assert oid not in s.loc and oid not in s.flip_ids and o.nbits <= 32
+      idx = len( s.comb32_objs )
+      s.comb32_objs.append( o )
+      s.loc[oid] = ( REGION_COMB32, idx, o.nbits )
+    return base
 
   def get_loc( s, b ):
     return s._place( b )

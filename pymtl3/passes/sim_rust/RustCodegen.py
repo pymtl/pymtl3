@@ -105,9 +105,10 @@ class _Expr:
 
 class RustJitBuilder:
 
-  def __init__( s, top, sig_map ):
-    s.top     = top
-    s.sig_map = sig_map
+  def __init__( s, top, sig_map, const_sig_vals=None ):
+    s.top            = top
+    s.sig_map        = sig_map
+    s.const_sig_vals = const_sig_vals or {}
 
     s.signal_list   = []
     s._sig_to_slot  = {}
@@ -625,6 +626,22 @@ class _BlockCompiler:
       nb = base_list[0].nbits
       if not all( x.nbits == nb for x in base_list ):
         raise UnsupportedRTL( "heterogeneous Bits array" )
+      n_elems = len( base_list )
+      if nb <= 64 and 1 <= n_elems <= 4:
+        # Lower small constant-size Bits array writes (e.g., 2-entry Queue RF)
+        # to inline branchless `ite` selects so they roll into SIMD loops!
+        idx_vid = s.builder.new_var_id()
+        pre.append( ( "vs", idx_vid, idx_expr.ir ) )
+        rhs = s._compile_expr( value_node, pre, expected_nbits=nb )
+        if not rhs.is_scalar():
+          raise UnsupportedRTL( "non-scalar store to <=64b array" )
+        val_vid = s.builder.new_var_id()
+        pre.append( ( "vs", val_vid, rhs.ir ) )
+        for k, dst_b in enumerate( base_list ):
+          sl = s.builder.intern_signal( dst_b )
+          cond = ( "bin", "eq", ( "v", idx_vid ), ( "c", k ), 1 )
+          pre.append( ( "ss", sl, non_blocking, nb, ( "ite", cond, ( "v", val_vid ), ( "s", sl ) ) ) )
+        return pre
       tid = s.builder.intern_table(
         [ s.builder.intern_signal( x ) for x in base_list ]
       )
@@ -654,11 +671,42 @@ class _BlockCompiler:
       nfields    = len( all_leaves[0] )
       if not all( len( lf ) == nfields for lf in all_leaves ):
         raise UnsupportedRTL( "heterogeneous BitStruct array" )
+      n_elems = len( base_list )
       idx_vid = s.builder.new_var_id()
       pre.append( ( "vs", idx_vid, idx_expr.ir ) )
       rhs = s._compile_expr(
         value_node, pre, expected_nbits=base_list[0].nbits
       )
+
+      if ( 1 <= n_elems <= 4
+           and all( lf.nbits <= 64 for row in all_leaves for lf in row )
+           and rhs.struct_leaves is not None and len( rhs.struct_leaves ) == nfields ):
+        # Lower small constant-size BitStruct array writes (e.g., 2-entry Queue RF)
+        # to inline branchless `ite` selects per field so they roll into SIMD loops!
+        rhs_vids = []
+        ok_scalar = True
+        for fidx in range( nfields ):
+          lf = rhs.struct_leaves[fidx]
+          if lf[0] == "sig":
+            rv_ir = ( "s", lf[1] )
+          elif lf[0] == "expr":
+            rv_ir = lf[1]
+          else:
+            ok_scalar = False
+            break
+          vid = s.builder.new_var_id()
+          pre.append( ( "vs", vid, rv_ir ) )
+          rhs_vids.append( vid )
+        if ok_scalar:
+          for k, row in enumerate( all_leaves ):
+            cond = ( "bin", "eq", ( "v", idx_vid ), ( "c", k ), 1 )
+            for fidx, dst_b in enumerate( row ):
+              sl = s.builder.intern_signal( dst_b )
+              pre.append( (
+                "ss", sl, non_blocking, dst_b.nbits,
+                ( "ite", cond, ( "v", rhs_vids[fidx] ), ( "s", sl ) )
+              ) )
+          return pre
 
       if rhs.struct_leaves is not None and len( rhs.struct_leaves ) == nfields:
         for fidx in range( nfields ):
@@ -1079,6 +1127,12 @@ class _BlockCompiler:
         lo_pair = ( "ite", b0, slots[1], slots[0] )
         hi_pair = ( "ite", b0, slots[3], slots[2] )
         return _Expr( ( "ite", b1, hi_pair, lo_pair ), nb )
+      # Constant-driven ROM array folding (e.g. 128-word instruction ROM shared across cores!)
+      if ( nb <= 32 and s.builder.const_sig_vals
+           and all( id( x ) in s.builder.const_sig_vals for x in base_list ) ):
+        rom_vals = [ s.builder.const_sig_vals[ id( x ) ] for x in base_list ]
+        tid = s.builder.intern_u32_table( rom_vals )
+        return _Expr( ( "rom", tid, n_elems, idx_expr.ir ), nb )
       tid = s.builder.intern_table(
         [ s.builder.intern_signal( x ) for x in base_list ]
       )

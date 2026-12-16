@@ -28,6 +28,7 @@ from pymtl3.passes.tracing.VcdGenerationPass import VcdGenerationPass
 from .CppArenaOpt import (
     ArenaLayout,
     compute_observer_comb_indices,
+    decycle_and_group_sccs,
     discover_rolled_batches,
     find_fusable_comb_ff_pairs,
 )
@@ -448,7 +449,38 @@ class CppPrepareSimPass(PrepareSimPass):
       self, top, engine, mapping, CppBitsCls, is_pure_rtl,
       flip_bits, flip_py_objs, pre_ff_py, post_flip_py, inport_check_step,
   ):
-    builder = CppKernelBuilder(top, mapping, flip_bits=flip_bits)
+    # Collect compile-time constant signals (driven purely by a Const net and
+    # never written by any update block, FF, or non-const net) for ROM folding.
+    const_sig_vals = {}
+    if hasattr(top, "get_all_value_nets"):
+      flip_id_set = {id(b) for b in flip_bits}
+      non_const_written = set()
+      for writer, sigs in top.get_all_value_nets():
+        if not isinstance(writer, Const):
+          for sg in sigs:
+            if sg is not writer and sg in mapping:
+              lv = mapping[sg][3]
+              if isinstance(lv, CppBitsCls):
+                non_const_written.add(id(lv))
+      # Also exclude any top-level InPort (can be driven by external testbench)
+      for sig, (_c, _i, _il, val) in mapping.items():
+        if sig.is_top_level_signal() and sig.get_host_component() is top and isinstance(val, CppBitsCls):
+          non_const_written.add(id(val))
+      for writer, sigs in top.get_all_value_nets():
+        if isinstance(writer, Const):
+          cobj = writer._dsl.const
+          if isinstance(cobj, (Bits, int)) and (isinstance(cobj, int) or cobj.nbits <= 32):
+            cval = int(cobj)
+            if 0 <= cval <= 0xFFFFFFFF:
+              for sg in sigs:
+                if sg is not writer and sg in mapping:
+                  lv = mapping[sg][3]
+                  if isinstance(lv, CppBitsCls) and lv.nbits <= 32:
+                    oid = id(lv)
+                    if oid not in flip_id_set and oid not in non_const_written:
+                      const_sig_vals[oid] = cval
+
+    builder = CppKernelBuilder(top, mapping, flip_bits=flip_bits, const_sig_vals=const_sig_vals)
 
     # -------------------------------------------------------------------
     # Phase 1: Lower update & FF blocks into symbolic CompiledBlockIR
@@ -539,8 +571,9 @@ class CppPrepareSimPass(PrepareSimPass):
         ff_core_p1.append(("engine", engine.make_py_step(blk)))
 
     # -------------------------------------------------------------------
-    # Phase 2: Homogeneous Template Loop Rolling + Fusion + Arena Layout
+    # Phase 2: Leaf/Statement-Level SCC De-Cycling + Template Loop Rolling + Fusion + Arena Layout
     # -------------------------------------------------------------------
+    up_p1 = decycle_and_group_sccs(up_p1, top=top)
     if self.enable_rolling:
       up_p2, comb_batches, bid = discover_rolled_batches(up_p1, is_ff=False, batch_counter_start=0, top=top)
       ff_core_p2, ff_batches, bid = discover_rolled_batches(ff_core_p1, is_ff=True, batch_counter_start=bid, top=top)
@@ -581,11 +614,177 @@ class CppPrepareSimPass(PrepareSimPass):
     fused_comb_ids = {cb.batch_id for cb, _fb, _m in fused_pairs}
     ff_to_fused = {fb.batch_id: (cb, m) for cb, fb, m in fused_pairs}
 
+    # Detect safe in-place contiguous C32 slabs for sparse dynamic FF arrays
+    # (e.g., RegisterFile.regs[32], SimpleMemRTL.ram[64]) so they bypass F32I/F32O
+    # memcpy, avoid S[] pointer chasing, and unlock zero-copy ping-pong!
+    def _is_ff_blk_raw_free(blk, arr_objs):
+      """Conservative forward AST dataflow check: prove that within `blk`, no
+      dynamic read of `arr_objs` can execute after a dynamic write to `arr_objs`."""
+      import ast as _ast
+      try:
+        host = top.get_update_block_host_component(blk)
+        info = host.get_update_block_info(blk)
+        if info is None:
+          return False
+        fn_def = info[4].body[0]
+      except Exception:
+        return False
+      target_ids = {id(o) for o in arr_objs}
+      env = dict(blk.__globals__)
+      if blk.__closure__:
+        for vn, cell in zip(blk.__code__.co_freevars, blk.__closure__):
+          try:
+            env[vn] = cell.cell_contents
+          except ValueError:
+            pass
+
+      def _resolves_to_arr(node):
+        if isinstance(node, _ast.Attribute) and isinstance(node.value, _ast.Name):
+          obj = host if node.value.id in ("s", "self") else env.get(node.value.id)
+          if obj is not None and hasattr(obj, node.attr):
+            val = getattr(obj, node.attr)
+            if isinstance(val, list) and len(val) == len(arr_objs) and all(id(x) in target_ids for x in val):
+              return True
+        return False
+
+      def _expr_reads_arr(node):
+        for sub in _ast.walk(node):
+          if isinstance(sub, _ast.Subscript) and _resolves_to_arr(sub.value):
+            return True
+        return False
+
+      def _check_stmts(slist, written):
+        for st in slist:
+          if isinstance(st, _ast.AugAssign):
+            if _expr_reads_arr(st.value):
+              if written:
+                return False, True
+            if isinstance(st.target, _ast.Subscript) and _resolves_to_arr(st.target.value):
+              if _expr_reads_arr(st.target.slice) and written:
+                return False, True
+              written = True
+          elif isinstance(st, _ast.Assign):
+            if _expr_reads_arr(st.value) and written:
+              return False, True
+          elif isinstance(st, _ast.If):
+            if _expr_reads_arr(st.test) and written:
+              return False, True
+            ok1, w1 = _check_stmts(st.body, written)
+            if not ok1:
+              return False, True
+            ok2, w2 = _check_stmts(st.orelse, written) if st.orelse else (True, written)
+            if not ok2:
+              return False, True
+            written = w1 or w2
+          elif isinstance(st, _ast.Pass):
+            pass
+          elif isinstance(st, _ast.Expr):
+            pass
+          else:
+            return False, True
+        return True, written
+
+      ok, _ = _check_stmts(fn_def.body, False)
+      return ok
+
+    # Collect signal IDs touched statically by non-dyn-array blocks/nets
+    static_scalar_ids = set(external_reads)
+    for tok in up_p1 + ff_core_p1:
+      k = tok[0]
+      if k == "block_ir":
+        for obj, _nb, _h in tok[1].sig_params:
+          static_scalar_ids.add(id(obj))
+      elif k == "net":
+        for src, _slo, dst, _dlo, _w in tok[1]:
+          if src is not None:
+            static_scalar_ids.add(id(src))
+          static_scalar_ids.add(id(dst))
+      elif k in ("scc_ir", "hybrid_scc_ir"):
+        for wb in tok[2]:
+          static_scalar_ids.add(id(wb))
+        for st in tok[1]:
+          if st[0] == "block_ir":
+            for obj, _nb, _h in st[1].sig_params:
+              static_scalar_ids.add(id(obj))
+
+    flip_id_set_all = {id(b) for b in flip_bits}
+    promoted_arr_keys = []
+    promoted_elem_ids = set()
+    if is_pure_rtl and not has_py_blocks and not has_trace and not flip_py_objs:
+      for arr_key, (_aid, objs, nbits) in builder.scalar_dyn_arrays.items():
+        if len(objs) < 8 or nbits > 32 or arr_key in builder.dyn_arr_non_nb_writes:
+          continue
+        eids = set(arr_key)
+        if not eids.issubset(flip_id_set_all):
+          continue
+        if not eids.isdisjoint(static_scalar_ids) or not eids.isdisjoint(promoted_elem_ids):
+          continue
+        wr_set = builder.dyn_arr_writes.get(arr_key, set())
+        rd_set = builder.dyn_arr_reads.get(arr_key, set())
+        if not wr_set or any(not is_f for (_b, is_f) in wr_set):
+          continue
+        ff_readers = {b for (b, is_f) in rd_set if is_f}
+        ff_writers = {b for (b, is_f) in wr_set if is_f}
+        if not ff_readers:
+          # Zero FF readers (e.g., RegisterFile.regs) -> 100% sound in-place C32 slab!
+          promoted_arr_keys.append(arr_key)
+          promoted_elem_ids.update(eids)
+        elif len(ff_writers) == 1 and ff_readers == ff_writers:
+          sole_blk = next(iter(ff_writers))
+          if _is_ff_blk_raw_free(sole_blk, objs):
+            promoted_arr_keys.append(arr_key)
+            promoted_elem_ids.update(eids)
+
+    # Filter promoted in-place dynamic FF arrays out of F32I/F32O flip_bits
+    arena_flip_bits = [b for b in flip_bits if id(b) not in promoted_elem_ids]
+    arena_flip_ids = {id(b) for b in arena_flip_bits}
+
+    # For non-rolled FF blocks with conditional scalar FFs (e.g., SimpleMemRTL.up_mem_ff),
+    # prepend `F32O[q] = F32I[q]` entry preservation when `q` has a single FF writer so
+    # 100% of arena_flip_bits are unconditionally written (unlocking zero-copy ping-pong!).
+    ff_writer_counts = {}
+    for tok in ff_core_p2:
+      if tok[0] == "block_ir":
+        for obj, _nb, _h in tok[1].sig_params:
+          oid = id(obj)
+          if oid in tok[1].write_ids and oid in arena_flip_ids:
+            ff_writer_counts[oid] = ff_writer_counts.get(oid, 0) + 1
+      elif tok[0] == "rolled":
+        for bir in tok[1].blocks:
+          for obj, _nb, _h in bir.sig_params:
+            oid = id(obj)
+            if oid in bir.write_ids and oid in arena_flip_ids:
+              ff_writer_counts[oid] = ff_writer_counts.get(oid, 0) + 1
+
+    preserve_ff_map = {}  # id(CompiledBlockIR) -> [Bits objs to preserve at entry]
+    extra_uncond_ff = set()
+    if self.enable_ping_pong and is_pure_rtl and not has_py_blocks and not has_trace and not flip_py_objs:
+      for tok in ff_core_p2:
+        if tok[0] == "block_ir":
+          bir = tok[1]
+          missing = []
+          seen_m = set()
+          for obj, _nb, _h in bir.sig_params:
+            oid = id(obj)
+            if (oid in bir.write_ids and oid not in bir.uncond_ff_write_ids
+                and oid in arena_flip_ids and ff_writer_counts.get(oid, 0) == 1
+                and oid not in seen_m):
+              seen_m.add(oid)
+              missing.append(obj)
+          if missing:
+            preserve_ff_map[id(bir)] = missing
+            extra_uncond_ff.update(seen_m)
+
     # Plan Split-Width Flat SoA Arena slot assignments
-    arena = ArenaLayout(flip_bits, CppBitsCls, align64=self.enable_align64)
+    arena = ArenaLayout(arena_flip_bits, CppBitsCls, align64=self.enable_align64)
+    promoted_bases = {}
+    for arr_key in promoted_arr_keys:
+      _aid, objs, _nb = builder.scalar_dyn_arrays[arr_key]
+      promoted_bases[arr_key] = arena.place_contiguous_comb32_slab(objs)
     arena.plan_from_batches(
-        ff_batches, comb_batches, fused_pairs, builder.all_referenced_bits, flip_bits
+        ff_batches, comb_batches, fused_pairs, builder.all_referenced_bits, arena_flip_bits
     )
+    builder.emit_scalar_dyn_array_accessors(promoted_bases)
 
     # -------------------------------------------------------------------
     # Phase 3: Emit Arena C++ Functions
@@ -596,7 +795,9 @@ class CppPrepareSimPass(PrepareSimPass):
       for tok in toks:
         kind = tok[0]
         if kind == "block_ir":
-          fn = builder.emit_block_fn(tok[1], arena)
+          fn = builder.emit_block_fn(
+              tok[1], arena, preserve_ff_objs=preserve_ff_map.get(id(tok[1]))
+          )
           out.append(("native", fn, False, ""))
         elif kind == "rolled":
           rb = tok[1]
@@ -640,11 +841,11 @@ class CppPrepareSimPass(PrepareSimPass):
     flip_fn_name = None
     ff_tokens = [("engine", engine.make_py_step(fn)) for fn in pre_ff_py]
     ff_tokens.extend(ff_core_emitted)
-    if flip_bits and not flip_py_objs:
-      flip_fn_name = builder.emit_flip_all_fn(flip_bits, arena)
+    if arena_flip_bits and not flip_py_objs:
+      flip_fn_name = builder.emit_flip_all_fn(arena_flip_bits, arena)
       ff_tokens.append(("native", flip_fn_name, False, ""))
-    elif flip_bits or flip_py_objs:
-      ff_tokens.append(("engine", engine.make_flip_step(flip_bits, flip_py_objs)))
+    elif arena_flip_bits or flip_py_objs:
+      ff_tokens.append(("engine", engine.make_flip_step(arena_flip_bits, flip_py_objs)))
     ff_tokens.append(("engine", adv_step))
     for fn in post_flip_py:
       ff_tokens.append(("engine", engine.make_py_step(fn)))
@@ -710,32 +911,24 @@ class CppPrepareSimPass(PrepareSimPass):
     if (is_pure_rtl and not has_py_blocks and not has_trace and not flip_py_objs
         and all(t[0] == "native" for t in update_tokens)
         and all(t[0] == "native" for t in ff_core_emitted)):
-      # Check if every FF is unconditionally written and <= 64 bits (ping-pong safe!)
-      all_uncond_ff = set()
-      has_dyn_arr = False
-      def _tok_has_dyn_arr(tok):
-        if tok[0] == "block_ir":
-          return bool(tok[1].has_dynamic_array)
-        if tok[0] in ("scc_ir", "hybrid_scc_ir"):
-          return any(_tok_has_dyn_arr(st) for st in tok[1])
-        return False
+      # Check if every arena FF is unconditionally written and <= 64 bits (ping-pong safe!)
+      all_uncond_ff = set(extra_uncond_ff)
       for tok in ff_core_p2:
         if tok[0] == "block_ir":
           all_uncond_ff.update(tok[1].uncond_ff_write_ids)
-          if tok[1].has_dynamic_array:
-            has_dyn_arr = True
         elif tok[0] == "rolled":
           all_uncond_ff.update(tok[1].uncond_ff_write_ids)
-      for tok in up_p2:
-        if _tok_has_dyn_arr(tok):
-          has_dyn_arr = True
-      has_wide_ff = any(b.nbits > 64 for b in flip_bits)
+      has_unpromoted_dyn_arr = (
+          builder.has_unpromotable_dyn_array
+          or any(ak not in promoted_bases for ak in builder.scalar_dyn_arrays)
+      )
+      has_wide_ff = any(b.nbits > 64 for b in arena_flip_bits)
       ping_pong_safe = (
           self.enable_ping_pong
           and not has_wide_ff
-          and not has_dyn_arr
+          and not has_unpromoted_dyn_arr
           and (len(arena.ff32_objs) > 0 or len(arena.ff64_objs) > 0)
-          and all(id(b) in all_uncond_ff for b in flip_bits)
+          and all(id(b) in all_uncond_ff for b in arena_flip_bits)
       )
 
       # 1. init_up_sym: full combinational evaluation (materializes all comb wires & outputs)

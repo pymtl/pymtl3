@@ -241,6 +241,19 @@ class ArenaLayout:
     for b in all_signals:
       self._place(b)
 
+  def place_contiguous_comb32_slab(self, objs):
+    """Allocate `objs` (all <=32-bit, NOT in flip_ids) contiguously inside C32
+    starting on a 64B cache-line boundary, returning the base index."""
+    self._pad_comb32_to_cacheline()
+    base = len(self.comb32_objs)
+    for o in objs:
+      oid = id(o)
+      assert oid not in self.loc and oid not in self.flip_ids and o.nbits <= 32
+      idx = len(self.comb32_objs)
+      self.comb32_objs.append(o)
+      self.loc[oid] = ("comb32", idx, o.nbits)
+    return base
+
   def get_loc(self, b):
     return self._place(b)
 
@@ -284,11 +297,270 @@ class ArenaLayout:
 
 
 _NAT_RE = re.compile(r"(\d+)")
+_IDX_STRIP_RE = re.compile(r"\[\d+\]")
 
 
 def _natural_key(text: str):
   parts = _NAT_RE.split(text)
   return tuple(int(p) if p.isdigit() else p for p in parts)
+
+
+_TMP_DEF_RE = re.compile(r"^\s*const\s+(?:uint32_t|uint64_t|bool)\s+(_t\d+)\s*=")
+_TMP_USE_RE = re.compile(r"\b(_t\d+)\b")
+_WRITE_LINE_RE = re.compile(r"^\s*@@W:(\d+)@@\s*=")
+_READ_PARAM_RE = re.compile(r"@@R:(\d+)@@")
+_CONST_PARAM_RE = re.compile(r"@@K:(\d+)@@")
+
+
+def _split_straight_line_cpp_block(ir: CompiledBlockIR):
+  """Split a pure straight-line SSA combinational `CompiledBlockIR` writing >= 2
+  signals into per-output atomic `CompiledBlockIR` slices for leaf-signal SCC
+  de-cycling."""
+  if ir.is_ff or ir.has_dynamic_array or ir.has_wide_or_slice or not ir.is_pure_comb_assigns:
+    return [ir]
+  if ir.local_decls:
+    return [ir]
+
+  def_lines = {}
+  def_order = []
+  write_lines = []
+  written_pidxs = []
+  for ln in ir.body_lines:
+    dm = _TMP_DEF_RE.match(ln)
+    if dm:
+      tname = dm.group(1)
+      if tname in def_lines:
+        return [ir]
+      def_lines[tname] = ln
+      def_order.append(tname)
+      continue
+    wm = _WRITE_LINE_RE.match(ln)
+    if wm:
+      wp = int(wm.group(1))
+      write_lines.append((wp, ln))
+      written_pidxs.append(wp)
+      continue
+    return [ir]
+
+  if len(write_lines) < 2 or len(written_pidxs) != len(set(written_pidxs)):
+    return [ir]
+
+  w_pidx_set = set(written_pidxs)
+  for ln in ir.body_lines:
+    for m in _READ_PARAM_RE.finditer(ln):
+      if int(m.group(1)) in w_pidx_set:
+        return [ir]
+
+  pieces = []
+  for sidx, (wp, wln) in enumerate(write_lines):
+    needed_t = set(_TMP_USE_RE.findall(wln))
+    work = list(needed_t)
+    while work:
+      tn = work.pop()
+      dln = def_lines.get(tn)
+      if dln is not None:
+        rhs_part = dln.split("=", 1)[1]
+        for u in _TMP_USE_RE.findall(rhs_part):
+          if u not in needed_t:
+            needed_t.add(u)
+            work.append(u)
+    sub_lines = [def_lines[t] for t in def_order if t in needed_t] + [wln]
+    # Compact sig_params and const_params for this slice so template_sig is canonical
+    used_p = []
+    used_p_set = set()
+    used_k = []
+    used_k_set = set()
+    read_ids = set()
+    write_ids = {id(ir.sig_params[wp][0])}
+    for sl in sub_lines:
+      for m in re.finditer(r"@@(R|W|N):(\d+)@@", sl):
+        p = int(m.group(2))
+        if m.group(1) == "R":
+          read_ids.add(id(ir.sig_params[p][0]))
+        if p not in used_p_set:
+          used_p_set.add(p)
+          used_p.append(p)
+      for m in _CONST_PARAM_RE.finditer(sl):
+        k = int(m.group(1))
+        if k not in used_k_set:
+          used_k_set.add(k)
+          used_k.append(k)
+    p_remap = {old: new for new, old in enumerate(used_p)}
+    k_remap = {old: new for new, old in enumerate(used_k)}
+
+    def _remap_line(sl):
+      sl = re.sub(r"@@(R|W|N):(\d+)@@", lambda m: f"@@{m.group(1)}:{p_remap[int(m.group(2))]}@@", sl)
+      sl = re.sub(r"@@K:(\d+)@@", lambda m: f"@@K:{k_remap[int(m.group(1))]}@@", sl)
+      return sl
+
+    new_lines = [_remap_line(sl) for sl in sub_lines]
+    new_sig_params = [ir.sig_params[p] for p in used_p]
+    new_const_params = [ir.const_params[k] for k in used_k]
+    pieces.append(CompiledBlockIR(
+        blk=ir.blk,
+        is_ff=False,
+        code_id=(ir.code_id, sidx),
+        local_decls=[],
+        body_lines=new_lines,
+        sig_params=new_sig_params,
+        const_params=new_const_params,
+        read_ids=read_ids,
+        write_ids=write_ids,
+        uncond_ff_write_ids=set(),
+        has_dynamic_array=False,
+        has_wide_or_slice=False,
+        all_u32=ir.all_u32,
+        top_if_info=None,
+        is_pure_comb_assigns=True,
+    ))
+  return pieces
+
+
+def decycle_and_group_sccs(up_p1, top=None):
+  """Dissolve false module/BitStruct-level `scc_ir` tokens that are acyclic at
+  the leaf-signal/statement level, template-group consecutive dissolved SCCs
+  so replicated cores' blocks roll into SIMD loops, and coalesce adjacent nets."""
+  def _tok_rw(tok):
+    if tok[0] == "block_ir":
+      return tok[1].read_ids, tok[1].write_ids
+    r = {id(c[0]) for c in tok[1] if c[0] is not None}
+    w = {id(c[2]) for c in tok[1]}
+    return r, w
+
+  def _try_decycle_one(sub_tokens):
+    tasks = []
+    for st in sub_tokens:
+      if st[0] == "block_ir":
+        for piece in _split_straight_line_cpp_block(st[1]):
+          tasks.append(("block_ir", piece))
+      elif st[0] == "net":
+        for entry in st[1]:
+          tasks.append(("net", [entry]))
+      else:
+        return None
+    n = len(tasks)
+    rws = [_tok_rw(t) for t in tasks]
+    adj = [set() for _ in range(n)]
+    indeg = [0] * n
+    for i in range(n):
+      ri, wi = rws[i]
+      for j in range(n):
+        if i == j:
+          continue
+        rj, wj = rws[j]
+        if not wi.isdisjoint(rj):
+          if j not in adj[i]:
+            adj[i].add(j)
+            indeg[j] += 1
+        elif i < j and not wi.isdisjoint(wj):
+          if j not in adj[i]:
+            adj[i].add(j)
+            indeg[j] += 1
+    q = [i for i in range(n) if indeg[i] == 0]
+    order = []
+    while q:
+      u = q.pop(0)
+      order.append(tasks[u])
+      for v in sorted(adj[u]):
+        indeg[v] -= 1
+        if indeg[v] == 0:
+          q.append(v)
+    return order if len(order) == n else None
+
+  def _group_dissolved_run(tasks):
+    n = len(tasks)
+    if n <= 1:
+      return tasks
+    rws = [_tok_rw(t) for t in tasks]
+    writers_of = defaultdict(list)
+    for idx, (_r, w) in enumerate(rws):
+      for oid in w:
+        writers_of[oid].append(idx)
+    adj = [set() for _ in range(n)]
+    indeg = [0] * n
+    for idx, (r, w) in enumerate(rws):
+      for oid in r:
+        for u in writers_of.get(oid, ()):
+          if u != idx and idx not in adj[u]:
+            adj[u].add(idx)
+            indeg[idx] += 1
+      for oid in w:
+        for u in writers_of.get(oid, ()):
+          if u < idx and idx not in adj[u]:
+            adj[u].add(idx)
+            indeg[idx] += 1
+
+    def _bkey(t):
+      if t[0] == "net":
+        return (0, "net", "")
+      ir = t[1]
+      rpath = ""
+      if top is not None:
+        try:
+          rpath = _IDX_STRIP_RE.sub("[*]", repr(top.get_update_block_host_component(ir.blk)))
+        except Exception:
+          pass
+      return (1, ir.template_sig if (not ir.has_dynamic_array and not ir.has_wide_or_slice) else id(ir), rpath)
+
+    def _nat(t):
+      if t[0] == "net":
+        return ()
+      ir = t[1]
+      bname = getattr(ir.blk, "__name__", "")
+      if top is not None:
+        try:
+          return (_natural_key(repr(top.get_update_block_host_component(ir.blk))), _natural_key(bname))
+        except Exception:
+          pass
+      return ((), _natural_key(bname))
+
+    bkeys = [_bkey(t) for t in tasks]
+    nats = [_nat(t) for t in tasks]
+    buckets = {}
+    for i in range(n):
+      if indeg[i] == 0:
+        buckets.setdefault(bkeys[i], []).append(i)
+    net_k = (0, "net", "")
+    out = []
+    while buckets:
+      if net_k in buckets:
+        ck = net_k
+      else:
+        ck = max(buckets.keys(), key=lambda k: (len(buckets[k]), -buckets[k][0]))
+      idxs = buckets.pop(ck)
+      idxs.sort(key=lambda i: nats[i])
+      for u in idxs:
+        out.append(tasks[u])
+        for v in adj[u]:
+          indeg[v] -= 1
+          if indeg[v] == 0:
+            buckets.setdefault(bkeys[v], []).append(v)
+    return out if len(out) == n else tasks
+
+  raw_out = []
+  dissolved_buf = []
+  def _flush():
+    if dissolved_buf:
+      raw_out.extend(_group_dissolved_run(dissolved_buf))
+      dissolved_buf.clear()
+
+  for tok in up_p1:
+    if tok[0] == "scc_ir":
+      dec = _try_decycle_one(tok[1])
+      if dec is not None:
+        dissolved_buf.extend(dec)
+        continue
+    _flush()
+    raw_out.append(tok)
+  _flush()
+
+  merged = []
+  for tok in raw_out:
+    if tok[0] == "net" and merged and merged[-1][0] == "net":
+      merged[-1] = ("net", merged[-1][1] + tok[1])
+    else:
+      merged.append(tok)
+  return merged
 
 
 def discover_rolled_batches(token_list, is_ff, batch_counter_start=0, min_batch=4, top=None):
@@ -315,6 +587,14 @@ def discover_rolled_batches(token_list, is_ff, batch_counter_start=0, min_batch=
         pass
     return ((), _natural_key(bname))
 
+  def _role_key(ir):
+    if top is not None:
+      try:
+        return _IDX_STRIP_RE.sub("[*]", repr(top.get_update_block_host_component(ir.blk)))
+      except Exception:
+        pass
+    return ""
+
   while i < n:
     tok = token_list[i]
     if tok[0] != "block_ir":
@@ -328,8 +608,9 @@ def discover_rolled_batches(token_list, is_ff, batch_counter_start=0, min_batch=
       i += 1
       continue
 
-    # Try to extend a homogeneous, hazard-free run
+    # Try to extend a homogeneous, role-matched, hazard-free run
     sig = ir0.template_sig
+    role0 = _role_key(ir0)
     run = [ir0]
     run_writes = set(ir0.write_ids)
     run_reads = set(ir0.read_ids)
@@ -337,7 +618,7 @@ def discover_rolled_batches(token_list, is_ff, batch_counter_start=0, min_batch=
     while j < n and token_list[j][0] == "block_ir":
       ir_j = token_list[j][1]
       if (ir_j.has_dynamic_array or ir_j.has_wide_or_slice or
-          ir_j.template_sig != sig):
+          ir_j.template_sig != sig or _role_key(ir_j) != role0):
         break
       # Distinct output targets across instances required for parallel/rolled safety
       if not run_writes.isdisjoint(ir_j.write_ids):
@@ -699,9 +980,9 @@ def emit_rolled_batch_cpp(
   return "\n".join(lines)
 
 
-def emit_single_block_arena_cpp(ir: CompiledBlockIR, arena: ArenaLayout, sig_slot_fn, fn_name: str):
+def emit_single_block_arena_cpp(ir: CompiledBlockIR, arena: ArenaLayout, sig_slot_fn, fn_name: str, preserve_ff_objs=None):
   """Lower a single non-rolled CompiledBlockIR into an arena-backed C++ function."""
-  use_u32 = ir.all_u32 and not ir.has_wide_or_slice and not ir.has_dynamic_array
+  use_u32 = ir.all_u32 and not ir.has_wide_or_slice
   read_exprs = []
   write_targets = []
   nb_targets = []
@@ -742,6 +1023,13 @@ def emit_single_block_arena_cpp(ir: CompiledBlockIR, arena: ArenaLayout, sig_slo
   ]
   for vname, _vnb in ir.local_decls:
     lines.append(f"  {ltype} _v_{vname} = 0;")
+  if preserve_ff_objs:
+    for pobj in preserve_ff_objs:
+      reg, idx, _ = arena.get_loc(pobj)
+      if reg == "ff32":
+        lines.append(f"  F32O[{idx}] = F32I[{idx}];")
+      elif reg == "ff64":
+        lines.append(f"  F64O[{idx}] = F64I[{idx}];")
   for sym_ln in ir.body_lines:
     lines.append("  " + _subst_symbolic_line(
         sym_ln, read_exprs, write_targets, nb_targets, const_exprs, use_u32))

@@ -28,7 +28,7 @@
 // Author : Moyang Wang
 //   Date : Dec 15, 2026
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cranelift::codegen::ir::{
   MachMemFlags, StackSlot, StackSlotData, StackSlotKind,
@@ -485,6 +485,8 @@ enum ArenaExpr {
   Var(u32),
   Sig(u32),
   Arr { table_id: usize, len: u32, idx: Box<ArenaExpr> },
+  RomLoad { table_id: usize, len: u32, idx: Box<ArenaExpr> },
+  C32ArrLoad { base: u32, len: u32, idx: Box<ArenaExpr> },
   SliceConst { slot: u32, lo: u32, width: u32 },
   SliceDyn { slot: u32, idx: Box<ArenaExpr>, width: u32 },
   Unary { op: UnOp, expr: Box<ArenaExpr>, nbits: u32 },
@@ -503,6 +505,13 @@ enum ArenaStmt {
     idx: ArenaExpr,
     non_blocking: bool,
     nbits: u32,
+    expr: ArenaExpr,
+  },
+  C32ArrSet {
+    base: u32,
+    len: u32,
+    nbits: u32,
+    idx: ArenaExpr,
     expr: ArenaExpr,
   },
   SliceSetConst { slot: u32, lo: u32, width: u32, expr: ArenaExpr },
@@ -693,6 +702,28 @@ fn parse_expr(obj: &Bound<'_, PyAny>) -> PyResult<ArenaExpr> {
         idx: Box::new(parse_expr(&tup.get_item(3)?)?),
       })
     }
+    "rom" => {
+      let len: u32 = tup.get_item(2)?.extract()?;
+      if len == 0 {
+        return Err(PyValueError::new_err("ROM length must be > 0"));
+      }
+      Ok(ArenaExpr::RomLoad {
+        table_id: tup.get_item(1)?.extract()?,
+        len,
+        idx: Box::new(parse_expr(&tup.get_item(3)?)?),
+      })
+    }
+    "c32r" => {
+      let len: u32 = tup.get_item(2)?.extract()?;
+      if len == 0 {
+        return Err(PyValueError::new_err("C32 array length must be > 0"));
+      }
+      Ok(ArenaExpr::C32ArrLoad {
+        base: tup.get_item(1)?.extract()?,
+        len,
+        idx: Box::new(parse_expr(&tup.get_item(3)?)?),
+      })
+    }
     "slc" => Ok(ArenaExpr::SliceConst {
       slot: tup.get_item(1)?.extract()?,
       lo: tup.get_item(2)?.extract()?,
@@ -768,6 +799,19 @@ fn parse_stmts(obj: &Bound<'_, PyAny>) -> PyResult<Vec<ArenaStmt>> {
           non_blocking: tup.get_item(4)?.extract()?,
           nbits: tup.get_item(5)?.extract()?,
           expr: parse_expr(&tup.get_item(6)?)?,
+        }
+      }
+      "c32w" => {
+        let len: u32 = tup.get_item(2)?.extract()?;
+        if len == 0 {
+          return Err(PyValueError::new_err("C32 array length must be > 0"));
+        }
+        ArenaStmt::C32ArrSet {
+          base: tup.get_item(1)?.extract()?,
+          len,
+          nbits: tup.get_item(3)?.extract()?,
+          idx: parse_expr(&tup.get_item(4)?)?,
+          expr: parse_expr(&tup.get_item(5)?)?,
         }
       }
       "slc" => ArenaStmt::SliceSetConst {
@@ -1126,6 +1170,7 @@ struct ArenaFnEmitter<'a, 'b> {
   table_is_u32: &'b [bool],
   u64_consts: &'b mut Vec<Box<[u64]>>,
   vars: HashMap<u32, Variable>,
+  promoted_comb_vars: HashMap<u32, Variable>,
   val_cache: HashMap<u32, Value>,
   next_cache: HashMap<u32, Value>,
   func_refs: HashMap<FuncId, cranelift::codegen::ir::FuncRef>,
@@ -1181,6 +1226,9 @@ impl<'a, 'b> ArenaFnEmitter<'a, 'b> {
   }
 
   fn read_narrow_val(&mut self, slot: u32) -> Value {
+    if let Some(&var) = self.promoted_comb_vars.get(&slot) {
+      return self.fb.use_var(var);
+    }
     if let Some(&v) = self.val_cache.get(&slot) {
       return v;
     }
@@ -1259,6 +1307,12 @@ impl<'a, 'b> ArenaFnEmitter<'a, 'b> {
   }
 
   fn write_narrow(&mut self, slot: u32, non_blocking: bool, val: Value) {
+    if !non_blocking {
+      if let Some(&var) = self.promoted_comb_vars.get(&slot) {
+        self.fb.def_var(var, val);
+        return;
+      }
+    }
     let a = self.sig_arena[slot as usize];
     match a.region {
       ArenaRegion::Ff32 => {
@@ -1393,6 +1447,31 @@ impl<'a, 'b> ArenaFnEmitter<'a, 'b> {
         } else {
           self.fb.ins().load(types::I64, MachMemFlags::trusted(), val_p, 0)
         }
+      }
+      ArenaExpr::RomLoad { table_id, len, idx } => {
+        let idx_v = self.emit_expr(idx);
+        let v32 = self.load_arr_slot_u32(*table_id, *len, idx_v);
+        self.fb.ins().uextend(types::I64, v32)
+      }
+      ArenaExpr::C32ArrLoad { base, len, idx } => {
+        let idx_v = self.emit_expr(idx);
+        let safe_idx = if len.is_power_of_two() {
+          self.fb.ins().band_imm_u(idx_v, (*len - 1) as i64)
+        } else {
+          let lim = self.fb.ins().iconst(types::I64, *len as i64);
+          let ok = self.fb.ins().icmp(IntCC::UnsignedLessThan, idx_v, lim);
+          let z = self.fb.ins().iconst(types::I64, 0);
+          self.fb.ins().select(ok, idx_v, z)
+        };
+        let off = self.fb.ins().ishl_imm_u(safe_idx, 2);
+        let addr = self.fb.ins().iadd(self.c32, off);
+        let v32 = self.fb.ins().load(
+          types::I32,
+          MachMemFlags::trusted(),
+          addr,
+          (*base as i32) * 4,
+        );
+        self.fb.ins().uextend(types::I64, v32)
       }
       ArenaExpr::SliceConst { slot, lo, width } => {
         if self.sig_meta[*slot as usize].nwords == 1 {
@@ -1583,21 +1662,24 @@ impl<'a, 'b> ArenaFnEmitter<'a, 'b> {
         let merge_blk = self.fb.create_block();
         self.fb.append_block_param(merge_blk, types::I64);
 
+        let saved_val = self.val_cache.clone();
+        let saved_next = self.next_cache.clone();
         self.fb.ins().brif(nz, then_blk, &[], else_blk, &[]);
-        self.clear_caches();
 
         self.fb.switch_to_block(then_blk);
         self.fb.seal_block(then_blk);
         let tv = self.emit_expr(then_e);
         self.fb.ins().jump(merge_blk, &[tv.into()]);
-        self.clear_caches();
 
+        self.val_cache = saved_val.clone();
+        self.next_cache = saved_next.clone();
         self.fb.switch_to_block(else_blk);
         self.fb.seal_block(else_blk);
         let ev = self.emit_expr(else_e);
         self.fb.ins().jump(merge_blk, &[ev.into()]);
-        self.clear_caches();
 
+        self.val_cache = saved_val;
+        self.next_cache = saved_next;
         self.fb.switch_to_block(merge_blk);
         self.fb.seal_block(merge_blk);
         self.fb.block_params(merge_blk)[0]
@@ -1647,6 +1729,34 @@ impl<'a, 'b> ArenaFnEmitter<'a, 'b> {
         } else {
           self.val_cache.clear();
         }
+      }
+      ArenaStmt::C32ArrSet { base, len, nbits, idx, expr } => {
+        let idx_v = self.emit_expr(idx);
+        let val_v = self.emit_expr(expr);
+        let masked = self.apply_mask64(val_v, *nbits);
+        let v32 = self.fb.ins().ireduce(types::I32, masked);
+        let safe_idx = if len.is_power_of_two() {
+          self.fb.ins().band_imm_u(idx_v, (*len - 1) as i64)
+        } else {
+          let lim = self.fb.ins().iconst(types::I64, *len as i64);
+          let ok = self.fb.ins().icmp(IntCC::UnsignedLessThan, idx_v, lim);
+          let z = self.fb.ins().iconst(types::I64, 0);
+          self.fb.ins().select(ok, idx_v, z)
+        };
+        let off = self.fb.ins().ishl_imm_u(safe_idx, 2);
+        let addr = self.fb.ins().iadd(self.c32, off);
+        self.fb.ins().store(
+          MachMemFlags::trusted(),
+          v32,
+          addr,
+          (*base as i32) * 4,
+        );
+        let lo = *base;
+        let hi = *base + *len;
+        self.val_cache.retain(|&sl, _| {
+          let a = self.sig_arena[sl as usize];
+          !(matches!(a.region, ArenaRegion::Comb32) && a.idx >= lo && a.idx < hi)
+        });
       }
       ArenaStmt::SliceSetConst { slot, lo, width, expr } => {
         let v = self.emit_expr(expr);
@@ -2104,10 +2214,111 @@ impl<'a, 'b> ArenaFnEmitter<'a, 'b> {
     if body.is_empty() {
       return;
     }
-    if trip_count >= 8 && stmts_simd_ok(body, params) {
+    if trip_count == 2 && stmts_simd_ok(body, params) {
+      self.emit_rolled_simd2(params, bcast_vals, body);
+    } else if trip_count >= 4 && stmts_simd_ok(body, params) {
       self.emit_rolled_simd_loop(trip_count, params, bcast_vals, body);
     } else {
       self.emit_rolled_scalar_loop(0, trip_count, params, bcast_vals, body);
+    }
+  }
+
+  // Straight-line 2-lane portable SIMD via I32X4 (8-byte I64 load/store, zero
+  // over-read/over-write, zero loop branch) for M == 2 replicated cores/lanes!
+  fn emit_rolled_simd2(
+    &mut self,
+    params: &[RolledParam],
+    bcast_vals: &[Option<Value>],
+    body: &[RolledStmt],
+  ) {
+    let mut splats: Vec<Option<Value>> = vec![None; params.len()];
+    let mut rd_ptrs: Vec<Option<Value>> = vec![None; params.len()];
+    let mut wr_ptrs: Vec<Option<Value>> = vec![None; params.len()];
+    let mut nb_ptrs: Vec<Option<Value>> = vec![None; params.len()];
+    let mut param_cache: HashMap<usize, Value> = HashMap::new();
+    let mem_unaligned = MachMemFlags::new().with_notrap();
+    let bc_flags = MachMemFlags::new().with_endianness(cranelift::codegen::ir::Endianness::Little);
+
+    for (pidx, p) in params.iter().enumerate() {
+      match *p {
+        RolledParam::Broadcast { .. } | RolledParam::ConstBroadcast(_) => {
+          if let Some(sv) = bcast_vals[pidx] {
+            let sp = self.fb.ins().splat(types::I32X4, sv);
+            splats[pidx] = Some(sp);
+            param_cache.insert(pidx, sp);
+          }
+        }
+        RolledParam::Affine1 { region, base } => {
+          let byte_off = (base as i64) * 4;
+          let rbase = self.region_base_ptr(region, false);
+          let rp = if byte_off == 0 { rbase } else { self.fb.ins().iadd_imm_s(rbase, byte_off) };
+          rd_ptrs[pidx] = Some(rp);
+          wr_ptrs[pidx] = Some(rp);
+          let nbase = self.region_base_ptr(region, true);
+          let np = if byte_off == 0 { nbase } else { self.fb.ins().iadd_imm_s(nbase, byte_off) };
+          nb_ptrs[pidx] = Some(np);
+          let v64 = self.fb.ins().load(types::F64, mem_unaligned, rp, 0);
+          let v2 = self.fb.ins().scalar_to_vector(types::F64X2, v64);
+          let v4 = self.fb.ins().bitcast(types::I32X4, bc_flags, v2);
+          param_cache.insert(pidx, v4);
+        }
+        RolledParam::ConstTable(tid) => {
+          let tp = self.fb.ins().iconst(self.ptr_t, self.table_ptrs[tid] as i64);
+          rd_ptrs[pidx] = Some(tp);
+          let v64 = self.fb.ins().load(types::F64, mem_unaligned, tp, 0);
+          let v2 = self.fb.ins().scalar_to_vector(types::F64X2, v64);
+          let v4 = self.fb.ins().bitcast(types::I32X4, bc_flags, v2);
+          param_cache.insert(pidx, v4);
+        }
+        RolledParam::Gather { region, table_id } => {
+          let tp = self.fb.ins().iconst(self.ptr_t, self.table_ptrs[table_id] as i64);
+          let rbase = self.region_base_ptr(region, false);
+          let i0 = self.fb.ins().load(types::I32, MachMemFlags::trusted(), tp, 0);
+          let i1 = self.fb.ins().load(types::I32, MachMemFlags::trusted(), tp, 4);
+          let u0 = self.fb.ins().uextend(self.ptr_t, i0);
+          let u1 = self.fb.ins().uextend(self.ptr_t, i1);
+          let o0 = self.fb.ins().ishl_imm_u(u0, 2);
+          let o1 = self.fb.ins().ishl_imm_u(u1, 2);
+          let p0 = self.fb.ins().iadd(rbase, o0);
+          let p1 = self.fb.ins().iadd(rbase, o1);
+          let s0 = self.fb.ins().load(types::I32, MachMemFlags::trusted(), p0, 0);
+          let s1 = self.fb.ins().load(types::I32, MachMemFlags::trusted(), p1, 0);
+          let v0 = self.fb.ins().splat(types::I32X4, s0);
+          let v4 = self.fb.ins().insertlane(v0, s1, 1);
+          param_cache.insert(pidx, v4);
+        }
+      }
+    }
+
+    let z_off = self.fb.ins().iconst(self.ptr_t, 0);
+    let mut vars: HashMap<u32, Value> = HashMap::new();
+    for st in body {
+      match st {
+        RolledStmt::VarSet { var_id, expr } => {
+          let v = self.emit_rolled_expr_simd(
+            expr, params, &splats, &rd_ptrs, z_off, 0, &vars, &mut param_cache,
+          );
+          vars.insert(*var_id, v);
+        }
+        RolledStmt::ParamStore { param_idx, non_blocking, nbits, expr } => {
+          let v = self.emit_rolled_expr_simd(
+            expr, params, &splats, &rd_ptrs, z_off, 0, &vars, &mut param_cache,
+          );
+          let masked = self.apply_mask_v32(v, *nbits);
+          let dst_base = if *non_blocking {
+            nb_ptrs[*param_idx].unwrap()
+          } else {
+            wr_ptrs[*param_idx].unwrap()
+          };
+          let v2 = self.fb.ins().bitcast(types::F64X2, bc_flags, masked);
+          let v64 = self.fb.ins().extractlane(v2, 0);
+          self.fb.ins().store(mem_unaligned, v64, dst_base, 0);
+          if !*non_blocking {
+            param_cache.insert(*param_idx, masked);
+          }
+        }
+        RolledStmt::If { .. } => unreachable!(),
+      }
     }
   }
 
@@ -2927,6 +3138,457 @@ impl<'a, 'b> ArenaFnEmitter<'a, 'b> {
 }
 
 //------------------------------------------------------------------------
+// Intra-Loop Comb-Only Wire SSA Promotion (Dead Store Elimination)
+//------------------------------------------------------------------------
+
+fn mark_expr_all_slots(
+  expr: &ArenaExpr,
+  tables: &[Box<[u32]>],
+  forbidden: &mut HashSet<u32>,
+  forbidden_c32_ranges: &mut Vec<(u32, u32)>,
+) {
+  match expr {
+    ArenaExpr::Const(_) | ArenaExpr::Var(_) => {}
+    ArenaExpr::Sig(sl) | ArenaExpr::SliceConst { slot: sl, .. } => {
+      forbidden.insert(*sl);
+    }
+    ArenaExpr::SliceDyn { slot: sl, idx, .. } => {
+      forbidden.insert(*sl);
+      mark_expr_all_slots(idx, tables, forbidden, forbidden_c32_ranges);
+    }
+    ArenaExpr::Arr { table_id, idx, .. } => {
+      for &sl in tables[*table_id].iter() {
+        forbidden.insert(sl);
+      }
+      mark_expr_all_slots(idx, tables, forbidden, forbidden_c32_ranges);
+    }
+    ArenaExpr::RomLoad { idx, .. } => {
+      mark_expr_all_slots(idx, tables, forbidden, forbidden_c32_ranges);
+    }
+    ArenaExpr::C32ArrLoad { base, len, idx } => {
+      forbidden_c32_ranges.push((*base, *base + *len));
+      mark_expr_all_slots(idx, tables, forbidden, forbidden_c32_ranges);
+    }
+    ArenaExpr::Unary { expr: e, .. } | ArenaExpr::Sext { expr: e, .. } => {
+      mark_expr_all_slots(e, tables, forbidden, forbidden_c32_ranges);
+    }
+    ArenaExpr::Binary { lhs, rhs, .. } => {
+      mark_expr_all_slots(lhs, tables, forbidden, forbidden_c32_ranges);
+      mark_expr_all_slots(rhs, tables, forbidden, forbidden_c32_ranges);
+    }
+    ArenaExpr::Select { cond, then_e, else_e }
+    | ArenaExpr::Ite { cond, then_e, else_e } => {
+      mark_expr_all_slots(cond, tables, forbidden, forbidden_c32_ranges);
+      mark_expr_all_slots(then_e, tables, forbidden, forbidden_c32_ranges);
+      mark_expr_all_slots(else_e, tables, forbidden, forbidden_c32_ranges);
+    }
+  }
+}
+
+fn mark_rolled_regions(
+  trip_count: u32,
+  params: &[RolledParam],
+  tables: &[Box<[u32]>],
+  forbidden_regions: &mut HashSet<(u8, u32)>,
+) {
+  let rcode = |r: ArenaRegion| -> u8 {
+    match r {
+      ArenaRegion::Comb32 => 1,
+      ArenaRegion::Comb64 => 2,
+      _ => 0,
+    }
+  };
+  for p in params {
+    match *p {
+      RolledParam::Affine1 { region, base } => {
+        let rc = rcode(region);
+        if rc != 0 {
+          for i in 0..trip_count {
+            forbidden_regions.insert((rc, base + i));
+          }
+        }
+      }
+      RolledParam::Gather { region, table_id } => {
+        let rc = rcode(region);
+        if rc != 0 {
+          for &idx in tables[table_id].iter() {
+            forbidden_regions.insert((rc, idx));
+          }
+        }
+      }
+      RolledParam::Broadcast { region, idx } => {
+        let rc = rcode(region);
+        if rc != 0 {
+          forbidden_regions.insert((rc, idx));
+        }
+      }
+      RolledParam::ConstTable(_) | RolledParam::ConstBroadcast(_) => {}
+    }
+  }
+}
+
+fn mark_stmts_all_slots(
+  stmts: &[ArenaStmt],
+  tables: &[Box<[u32]>],
+  forbidden: &mut HashSet<u32>,
+  forbidden_c32_ranges: &mut Vec<(u32, u32)>,
+  forbidden_regions: &mut HashSet<(u8, u32)>,
+) {
+  for st in stmts {
+    match st {
+      ArenaStmt::VarSet { expr, .. } => {
+        mark_expr_all_slots(expr, tables, forbidden, forbidden_c32_ranges);
+      }
+      ArenaStmt::SigSet { slot, expr, .. } => {
+        forbidden.insert(*slot);
+        mark_expr_all_slots(expr, tables, forbidden, forbidden_c32_ranges);
+      }
+      ArenaStmt::ArrSet { table_id, idx, expr, .. } => {
+        for &sl in tables[*table_id].iter() {
+          forbidden.insert(sl);
+        }
+        mark_expr_all_slots(idx, tables, forbidden, forbidden_c32_ranges);
+        mark_expr_all_slots(expr, tables, forbidden, forbidden_c32_ranges);
+      }
+      ArenaStmt::C32ArrSet { base, len, idx, expr, .. } => {
+        forbidden_c32_ranges.push((*base, *base + *len));
+        mark_expr_all_slots(idx, tables, forbidden, forbidden_c32_ranges);
+        mark_expr_all_slots(expr, tables, forbidden, forbidden_c32_ranges);
+      }
+      ArenaStmt::SliceSetConst { slot, expr, .. } => {
+        forbidden.insert(*slot);
+        mark_expr_all_slots(expr, tables, forbidden, forbidden_c32_ranges);
+      }
+      ArenaStmt::SliceSetDyn { slot, idx, expr, .. } => {
+        forbidden.insert(*slot);
+        mark_expr_all_slots(idx, tables, forbidden, forbidden_c32_ranges);
+        mark_expr_all_slots(expr, tables, forbidden, forbidden_c32_ranges);
+      }
+      ArenaStmt::WideCopy { dst_slot, src_slot, .. }
+      | ArenaStmt::NetCopySlice { dst_slot, src_slot, .. } => {
+        forbidden.insert(*dst_slot);
+        forbidden.insert(*src_slot);
+      }
+      ArenaStmt::WideCopyArrRead { dst_slot, table_id, idx, .. } => {
+        forbidden.insert(*dst_slot);
+        for &sl in tables[*table_id].iter() {
+          forbidden.insert(sl);
+        }
+        mark_expr_all_slots(idx, tables, forbidden, forbidden_c32_ranges);
+      }
+      ArenaStmt::WideCopyArrWrite { table_id, idx, src_slot, .. } => {
+        forbidden.insert(*src_slot);
+        for &sl in tables[*table_id].iter() {
+          forbidden.insert(sl);
+        }
+        mark_expr_all_slots(idx, tables, forbidden, forbidden_c32_ranges);
+      }
+      ArenaStmt::WideZero { dst_slot, .. }
+      | ArenaStmt::NetConstWide { dst_slot, .. } => {
+        forbidden.insert(*dst_slot);
+      }
+      ArenaStmt::WideZeroArr { table_id, idx, .. } => {
+        for &sl in tables[*table_id].iter() {
+          forbidden.insert(sl);
+        }
+        mark_expr_all_slots(idx, tables, forbidden, forbidden_c32_ranges);
+      }
+      ArenaStmt::Flip(slots) => {
+        for &sl in slots {
+          forbidden.insert(sl);
+        }
+      }
+      ArenaStmt::FlipArena { wide_slots, .. } => {
+        for &sl in wide_slots {
+          forbidden.insert(sl);
+        }
+      }
+      ArenaStmt::If { cond, then_body, else_body } => {
+        mark_expr_all_slots(cond, tables, forbidden, forbidden_c32_ranges);
+        mark_stmts_all_slots(
+          then_body,
+          tables,
+          forbidden,
+          forbidden_c32_ranges,
+          forbidden_regions,
+        );
+        mark_stmts_all_slots(
+          else_body,
+          tables,
+          forbidden,
+          forbidden_c32_ranges,
+          forbidden_regions,
+        );
+      }
+      ArenaStmt::Scc { watch_slots, body } => {
+        for &sl in watch_slots {
+          forbidden.insert(sl);
+        }
+        mark_stmts_all_slots(
+          body,
+          tables,
+          forbidden,
+          forbidden_c32_ranges,
+          forbidden_regions,
+        );
+      }
+      ArenaStmt::RolledLoop { trip_count, params, .. } => {
+        mark_rolled_regions(*trip_count, params, tables, forbidden_regions);
+      }
+    }
+  }
+}
+
+fn check_comb_expr_reads(
+  expr: &ArenaExpr,
+  defined: &HashSet<u32>,
+  tables: &[Box<[u32]>],
+  forbidden: &mut HashSet<u32>,
+  forbidden_c32_ranges: &mut Vec<(u32, u32)>,
+) {
+  match expr {
+    ArenaExpr::Const(_) | ArenaExpr::Var(_) => {}
+    ArenaExpr::Sig(sl) | ArenaExpr::SliceConst { slot: sl, .. } => {
+      if !defined.contains(sl) {
+        forbidden.insert(*sl);
+      }
+    }
+    ArenaExpr::SliceDyn { slot: sl, idx, .. } => {
+      forbidden.insert(*sl);
+      check_comb_expr_reads(idx, defined, tables, forbidden, forbidden_c32_ranges);
+    }
+    ArenaExpr::Arr { table_id, idx, .. } => {
+      for &sl in tables[*table_id].iter() {
+        forbidden.insert(sl);
+      }
+      check_comb_expr_reads(idx, defined, tables, forbidden, forbidden_c32_ranges);
+    }
+    ArenaExpr::RomLoad { idx, .. } => {
+      check_comb_expr_reads(idx, defined, tables, forbidden, forbidden_c32_ranges);
+    }
+    ArenaExpr::C32ArrLoad { base, len, idx } => {
+      forbidden_c32_ranges.push((*base, *base + *len));
+      check_comb_expr_reads(idx, defined, tables, forbidden, forbidden_c32_ranges);
+    }
+    ArenaExpr::Unary { expr: e, .. } | ArenaExpr::Sext { expr: e, .. } => {
+      check_comb_expr_reads(e, defined, tables, forbidden, forbidden_c32_ranges);
+    }
+    ArenaExpr::Binary { lhs, rhs, .. } => {
+      check_comb_expr_reads(lhs, defined, tables, forbidden, forbidden_c32_ranges);
+      check_comb_expr_reads(rhs, defined, tables, forbidden, forbidden_c32_ranges);
+    }
+    ArenaExpr::Select { cond, then_e, else_e }
+    | ArenaExpr::Ite { cond, then_e, else_e } => {
+      check_comb_expr_reads(cond, defined, tables, forbidden, forbidden_c32_ranges);
+      check_comb_expr_reads(then_e, defined, tables, forbidden, forbidden_c32_ranges);
+      check_comb_expr_reads(else_e, defined, tables, forbidden, forbidden_c32_ranges);
+    }
+  }
+}
+
+fn walk_comb_stmts_for_ssa(
+  stmts: &[ArenaStmt],
+  sig_meta: &[SignalMeta],
+  sig_arena: &[ArenaSlot],
+  tables: &[Box<[u32]>],
+  defined: &mut HashSet<u32>,
+  candidates: &mut HashSet<u32>,
+  forbidden: &mut HashSet<u32>,
+  forbidden_c32_ranges: &mut Vec<(u32, u32)>,
+  forbidden_regions: &mut HashSet<(u8, u32)>,
+) {
+  let is_narrow_comb = |sl: u32| -> bool {
+    sig_meta[sl as usize].nwords == 1
+      && matches!(
+        sig_arena[sl as usize].region,
+        ArenaRegion::Comb32 | ArenaRegion::Comb64
+      )
+  };
+  for st in stmts {
+    match st {
+      ArenaStmt::VarSet { expr, .. } => {
+        check_comb_expr_reads(expr, defined, tables, forbidden, forbidden_c32_ranges);
+      }
+      ArenaStmt::SigSet { slot, non_blocking, expr, .. } => {
+        check_comb_expr_reads(expr, defined, tables, forbidden, forbidden_c32_ranges);
+        if !*non_blocking && is_narrow_comb(*slot) {
+          defined.insert(*slot);
+          candidates.insert(*slot);
+        } else {
+          forbidden.insert(*slot);
+        }
+      }
+      ArenaStmt::SliceSetConst { slot, lo, width, expr } => {
+        check_comb_expr_reads(expr, defined, tables, forbidden, forbidden_c32_ranges);
+        let nb = sig_meta[*slot as usize].nbits;
+        if is_narrow_comb(*slot) {
+          if *lo == 0 && *width == nb {
+            defined.insert(*slot);
+            candidates.insert(*slot);
+          } else if !defined.contains(slot) {
+            forbidden.insert(*slot);
+          }
+        } else {
+          forbidden.insert(*slot);
+        }
+      }
+      ArenaStmt::NetCopySlice { dst_slot, dst_lo, src_slot, width, .. } => {
+        if sig_meta[*dst_slot as usize].nwords != 1
+          || sig_meta[*src_slot as usize].nwords != 1
+        {
+          forbidden.insert(*dst_slot);
+          forbidden.insert(*src_slot);
+        } else {
+          if !defined.contains(src_slot) {
+            forbidden.insert(*src_slot);
+          }
+          let nb = sig_meta[*dst_slot as usize].nbits;
+          if is_narrow_comb(*dst_slot) {
+            if *dst_lo == 0 && *width == nb {
+              defined.insert(*dst_slot);
+              candidates.insert(*dst_slot);
+            } else if !defined.contains(dst_slot) {
+              forbidden.insert(*dst_slot);
+            }
+          } else {
+            forbidden.insert(*dst_slot);
+          }
+        }
+      }
+      ArenaStmt::If { cond, then_body, else_body } => {
+        check_comb_expr_reads(cond, defined, tables, forbidden, forbidden_c32_ranges);
+        let mut def_then = defined.clone();
+        let mut def_else = defined.clone();
+        walk_comb_stmts_for_ssa(
+          then_body,
+          sig_meta,
+          sig_arena,
+          tables,
+          &mut def_then,
+          candidates,
+          forbidden,
+          forbidden_c32_ranges,
+          forbidden_regions,
+        );
+        walk_comb_stmts_for_ssa(
+          else_body,
+          sig_meta,
+          sig_arena,
+          tables,
+          &mut def_else,
+          candidates,
+          forbidden,
+          forbidden_c32_ranges,
+          forbidden_regions,
+        );
+        // Any slot newly defined in BOTH branches is unconditionally defined
+        // after the `if`; any slot written in ONLY one branch (and not already
+        // defined before the `if`) must stay in memory.
+        for &sl in &def_then {
+          if !defined.contains(&sl) {
+            if def_else.contains(&sl) {
+              defined.insert(sl);
+            } else {
+              forbidden.insert(sl);
+            }
+          }
+        }
+        for &sl in &def_else {
+          if !defined.contains(&sl) && !def_then.contains(&sl) {
+            forbidden.insert(sl);
+          }
+        }
+      }
+      ArenaStmt::ArrSet { .. }
+      | ArenaStmt::C32ArrSet { .. }
+      | ArenaStmt::SliceSetDyn { .. }
+      | ArenaStmt::WideCopy { .. }
+      | ArenaStmt::WideCopyArrRead { .. }
+      | ArenaStmt::WideCopyArrWrite { .. }
+      | ArenaStmt::WideZero { .. }
+      | ArenaStmt::WideZeroArr { .. }
+      | ArenaStmt::NetConstWide { .. }
+      | ArenaStmt::Flip(_)
+      | ArenaStmt::FlipArena { .. }
+      | ArenaStmt::Scc { .. }
+      | ArenaStmt::RolledLoop { .. } => {
+        mark_stmts_all_slots(
+          std::slice::from_ref(st),
+          tables,
+          forbidden,
+          forbidden_c32_ranges,
+          forbidden_regions,
+        );
+      }
+    }
+  }
+}
+
+fn find_ssa_promotable_comb_slots(
+  ff_stmts: &[ArenaStmt],
+  comb_stmts: &[ArenaStmt],
+  sig_meta: &[SignalMeta],
+  sig_arena: &[ArenaSlot],
+  tables: &[Box<[u32]>],
+) -> Vec<u32> {
+  if comb_stmts.is_empty() {
+    return Vec::new();
+  }
+  let mut forbidden: HashSet<u32> = HashSet::new();
+  let mut forbidden_c32_ranges: Vec<(u32, u32)> = Vec::new();
+  let mut forbidden_regions: HashSet<(u8, u32)> = HashSet::new();
+
+  // Any slot read/written in ff_stmts must stay in arena memory!
+  mark_stmts_all_slots(
+    ff_stmts,
+    tables,
+    &mut forbidden,
+    &mut forbidden_c32_ranges,
+    &mut forbidden_regions,
+  );
+
+  let mut defined: HashSet<u32> = HashSet::new();
+  let mut candidates: HashSet<u32> = HashSet::new();
+  walk_comb_stmts_for_ssa(
+    comb_stmts,
+    sig_meta,
+    sig_arena,
+    tables,
+    &mut defined,
+    &mut candidates,
+    &mut forbidden,
+    &mut forbidden_c32_ranges,
+    &mut forbidden_regions,
+  );
+
+  let mut out: Vec<u32> = Vec::new();
+  for sl in candidates {
+    if forbidden.contains(&sl) {
+      continue;
+    }
+    let a = sig_arena[sl as usize];
+    let rc = match a.region {
+      ArenaRegion::Comb32 => 1,
+      ArenaRegion::Comb64 => 2,
+      _ => continue,
+    };
+    if forbidden_regions.contains(&(rc, a.idx)) {
+      continue;
+    }
+    if rc == 1
+      && forbidden_c32_ranges
+        .iter()
+        .any(|&(lo, hi)| a.idx >= lo && a.idx < hi)
+    {
+      continue;
+    }
+    out.push(sl);
+  }
+  out.sort_unstable();
+  out
+}
+
+//------------------------------------------------------------------------
 // Public Arena + Fused Batch Loop Compilation Entry Point
 //------------------------------------------------------------------------
 
@@ -3061,6 +3723,7 @@ pub(crate) fn compile_arena_bundle(
           table_is_u32,
           u64_consts: &mut storage._u64_consts,
           vars: HashMap::new(),
+          promoted_comb_vars: HashMap::new(),
           val_cache: HashMap::new(),
           next_cache: HashMap::new(),
           func_refs: HashMap::new(),
@@ -3153,11 +3816,28 @@ pub(crate) fn compile_arena_bundle(
         table_is_u32,
         u64_consts: &mut storage._u64_consts,
         vars: HashMap::new(),
+        promoted_comb_vars: HashMap::new(),
         val_cache: HashMap::new(),
         next_cache: HashMap::new(),
         func_refs: HashMap::new(),
         err_block: None,
       };
+
+      let promotable_comb = find_ssa_promotable_comb_slots(
+        &ff_stmts,
+        &comb_stmts,
+        sig_meta,
+        sig_arena,
+        &storage._u32_tables[table_base_idx..],
+      );
+      let mut comb_ssa_map: HashMap<u32, Variable> =
+        HashMap::with_capacity(promotable_comb.len());
+      let init_zero = em.fb.ins().iconst(types::I64, 0);
+      for &sl in &promotable_comb {
+        let v = em.fb.declare_var(types::I64);
+        em.fb.def_var(v, init_zero);
+        comb_ssa_map.insert(sl, v);
+      }
 
       let t_var = em.fb.declare_var(types::I64);
       let z64 = em.fb.ins().iconst(types::I64, 0);
@@ -3207,7 +3887,9 @@ pub(crate) fn compile_arena_bundle(
           em.f64_i = f64_b;
           em.f64_o = f64_a;
           em.clear_caches();
+          std::mem::swap(&mut em.promoted_comb_vars, &mut comb_ssa_map);
           em.emit_stmts(&comb_stmts);
+          std::mem::swap(&mut em.promoted_comb_vars, &mut comb_ssa_map);
         }
 
         // Pointer swap (zero memcpy!)
@@ -3231,7 +3913,9 @@ pub(crate) fn compile_arena_bundle(
         }
         if !comb_stmts.is_empty() {
           em.clear_caches();
+          std::mem::swap(&mut em.promoted_comb_vars, &mut comb_ssa_map);
           em.emit_stmts(&comb_stmts);
+          std::mem::swap(&mut em.promoted_comb_vars, &mut comb_ssa_map);
         }
       }
 
