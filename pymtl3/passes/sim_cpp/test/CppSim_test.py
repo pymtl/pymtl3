@@ -593,3 +593,15 @@ def test_cpp_epoch_dirty_inport_lshift_flip():
   dut.sim_tick()
   assert int( dut.reg_ ) == 42
   assert int( dut.out ) == 84
+
+
+def test_cpp_small_mux_sext_and_multicore_riscv_4core_parity():
+  from benchmarks.multicore_riscv import MultiCoreRiscvTop
+  ref = MultiCoreRiscvTop( 4 ); ref.elaborate(); ref.apply( DefaultPassGroup() ); ref.sim_reset()
+  dut = MultiCoreRiscvTop( 4 ); dut.elaborate(); dut.apply( CppCompiledPassGroup() ); dut.sim_reset()
+  for _ in range( 500 ):
+    ref.sim_tick()
+  dut.sim_tick_n( 500 )
+  assert int( dut.sig_out ) == int( ref.sig_out )
+  assert int( dut.total_commits ) == int( ref.total_commits )
+  assert dut._sim.cpp_stats["rolled_batches"] >= 50

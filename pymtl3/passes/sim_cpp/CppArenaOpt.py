@@ -304,12 +304,16 @@ def discover_rolled_batches(token_list, is_ff, batch_counter_start=0, min_batch=
   i = 0
 
   def _inst_order_key(ir):
+    bname = getattr(ir.blk, "__name__", "")
     if top is not None:
       try:
-        return _natural_key(repr(top.get_update_block_host_component(ir.blk)))
+        return (
+            _natural_key(repr(top.get_update_block_host_component(ir.blk))),
+            _natural_key(bname),
+        )
       except Exception:
         pass
-    return (0,)
+    return ((), _natural_key(bname))
 
   while i < n:
     tok = token_list[i]

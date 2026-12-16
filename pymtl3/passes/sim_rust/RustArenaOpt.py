@@ -168,13 +168,19 @@ def _try_if_convert_stmts( stmts, is_ff ):
   return out
 
 
-def _collect_ir_rw( stmts, signal_list ):
+def _collect_ir_rw( stmts, signal_list, tables=None ):
   """Analyze standard `RustCodegen` IR statements to collect:
   (read_ids, write_ids, uncond_ff_write_ids, has_dyn_arr, has_wide)."""
   read_ids = set()
   write_ids = set()
   has_dyn_arr = False
   has_wide = False
+
+  def _add_table_ids( tid, dst_set ):
+    if tables is not None and 0 <= tid < len( tables ):
+      for sl in tables[tid]:
+        if 0 <= sl < len( signal_list ):
+          dst_set.add( id( signal_list[sl] ) )
 
   def _walk_e( e ):
     nonlocal has_dyn_arr, has_wide
@@ -197,6 +203,7 @@ def _collect_ir_rw( stmts, signal_list ):
       _walk_e( e[2] )
     elif tag == "a":
       has_dyn_arr = True
+      _add_table_ids( e[1], read_ids )
       _walk_e( e[3] )
     elif tag == "un":
       _walk_e( e[2] )
@@ -227,6 +234,7 @@ def _collect_ir_rw( stmts, signal_list ):
         _walk_e( st[4] )
       elif tag == "as":
         has_dyn_arr = True
+        _add_table_ids( st[1], write_ids )
         _walk_e( st[3] )
         _walk_e( st[6] )
       elif tag == "slc":
@@ -256,6 +264,16 @@ def _collect_ir_rw( stmts, signal_list ):
       elif tag in ( "wcar", "wcaw", "wza" ):
         has_dyn_arr = True
         has_wide = True
+        if tag == "wcar":
+          _add_table_ids( st[2], read_ids )
+          if 0 <= st[1] < len( signal_list ):
+            write_ids.add( id( signal_list[st[1]] ) )
+        elif tag == "wcaw":
+          _add_table_ids( st[1], write_ids )
+          if 0 <= st[2] < len( signal_list ):
+            read_ids.add( id( signal_list[st[2]] ) )
+        else:
+          _add_table_ids( st[1], write_ids )
       elif tag == "ncs":
         dobj = signal_list[ st[1] ]
         sobj = signal_list[ st[3] ]
@@ -297,7 +315,7 @@ class RustBlockIR:
     "is_pure_comb_assigns", "pure_comb_writes",
   )
 
-  def __init__( s, blk, is_ff, stmts, signal_list, flip_ids ):
+  def __init__( s, blk, is_ff, stmts, signal_list, flip_ids, tables=None ):
     s.blk   = blk
     s.is_ff = is_ff
     s.stmts = _try_if_convert_stmts( stmts, is_ff )
@@ -305,7 +323,7 @@ class RustBlockIR:
     (
       s.read_ids, s.write_ids, s.uncond_ff_write_ids,
       s.has_dynamic_array, s.has_wide
-    ) = _collect_ir_rw( s.stmts, signal_list )
+    ) = _collect_ir_rw( s.stmts, signal_list, tables=tables )
 
     s.rollable             = False
     s.template_sig         = None
@@ -386,6 +404,17 @@ class RustBlockIR:
         return ( "rb", op, _pe( lhs ), _pe( rhs ), nb )
       if tag in ( "sel", "ite" ):
         return ( "rsel", _pe( e[1] ), _pe( e[2] ), _pe( e[3] ) )
+      if tag == "sext":
+        src_e, from_nb, to_nb = e[1], e[2], e[3]
+        if to_nb > 32 or from_nb <= 0:
+          raise ValueError( ">32b sext" )
+        psrc = _pe( src_e )
+        if from_nb >= to_nb:
+          if to_nb == 32:
+            return psrc
+          return ( "rb", "and", psrc, _pe( ( "c", ( 1 << to_nb ) - 1 ) ), to_nb )
+        sbit_c = _pe( ( "c", 1 << ( from_nb - 1 ) ) )
+        return ( "rb", "sub", ( "rb", "xor", psrc, sbit_c, to_nb ), sbit_c, to_nb )
       raise ValueError( f"unsupported expr {tag}" )
 
     def _ps( slist ):
@@ -423,11 +452,15 @@ class RustBlockIR:
         return tuple( _freeze( i ) for i in x )
       return x
 
-    code_obj = getattr( s.blk, "__code__", None )
-    code_id = (
-      ( code_obj.co_filename, code_obj.co_firstlineno, s.blk.__name__ )
-      if code_obj is not None else s.blk.__name__
-    )
+    bname = getattr( s.blk, "__name__", "" )
+    if bname.startswith( "_lambda__" ):
+      code_id = ( "_lambda__", re.sub( r"_\d+(?=_)", "_*", bname ) )
+    else:
+      code_obj = getattr( s.blk, "__code__", None )
+      code_id = (
+        ( code_obj.co_filename, code_obj.co_firstlineno, bname )
+        if code_obj is not None else bname
+      )
 
     s.rollable     = True
     s.rolled_stmts = rstmts
@@ -504,12 +537,16 @@ def discover_rolled_batches( token_list, is_ff, batch_counter_start=0,
   i = 0
 
   def _inst_key( ir ):
+    bname = getattr( ir.blk, "__name__", "" )
     if top is not None:
       try:
-        return _natural_key( repr( top.get_update_block_host_component( ir.blk ) ) )
+        return (
+          _natural_key( repr( top.get_update_block_host_component( ir.blk ) ) ),
+          _natural_key( bname ),
+        )
       except Exception:
         pass
-    return ( ir.blk.__name__, )
+    return ( (), _natural_key( bname ) )
 
   while i < n:
     tok = token_list[i]

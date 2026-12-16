@@ -543,3 +543,81 @@ def test_cross_iteration_comb_ff_no_unsound_fusion():
     ref.sim_tick()
   dut.sim_tick_n( 25 )
   assert int( dut.out ) == int( ref.out )
+
+
+def test_small_mux_sext_and_dyn_array_observer_soundness():
+  @bitstruct
+  class SmallPkt:
+    tag: Bits4
+    val: Bits16
+
+  class MuxSextLane( Component ):
+    def construct( s ):
+      s.sel2 = InPort( Bits1 )
+      s.sel3 = InPort( Bits2 )
+      s.sel4 = InPort( Bits2 )
+      s.in2  = [ InPort( Bits32 ) for _ in range( 2 ) ]
+      s.in3  = [ InPort( Bits32 ) for _ in range( 3 ) ]
+      s.in4  = [ InPort( Bits32 ) for _ in range( 4 ) ]
+      s.pkts = [ InPort( SmallPkt ) for _ in range( 2 ) ]
+      s.raw8 = InPort( Bits8 )
+      s.out  = OutPort( Bits32 )
+      s.pkt_out = OutPort( SmallPkt )
+
+      @update
+      def up_mux_sext():
+        a = s.in4[ s.sel4 ]
+        b = s.in3[ s.sel3 ]
+        c = s.in2[ s.sel2 ]
+        s.out @= a ^ b ^ c ^ sext( s.raw8, 32 )
+        s.pkt_out @= s.pkts[ s.sel2 ]
+
+  class Top( Component ):
+    def construct( s, N=8 ):
+      s.lanes = [ MuxSextLane() for _ in range( N ) ]
+      s.mem   = [ Wire( Bits32 ) for _ in range( 8 ) ]
+      s.idx   = Wire( Bits3 )
+      s.acc   = OutPort( Bits32 )
+      for i in range( N ):
+        s.lanes[i].sel2 //= s.idx[0:1]
+        s.lanes[i].sel3 //= lambda: s.idx[0:2] if s.idx[0:2] < 3 else Bits2( 2 )
+        s.lanes[i].sel4 //= s.idx[0:2]
+        s.lanes[i].raw8 //= lambda: ( zext( s.idx, 8 ) * Bits8( 37 ) ) + Bits8( ( i * 29 ) & 0xff )
+        for k in range( 2 ):
+          s.lanes[i].in2[k] //= Bits32( ( i + 1 ) * 0x100 + k * 13 )
+        for k in range( 3 ):
+          s.lanes[i].in3[k] //= Bits32( ( i + 1 ) * 0x200 + k * 19 )
+        for k in range( 4 ):
+          s.lanes[i].in4[k] //= Bits32( ( i + 1 ) * 0x300 + k * 17 )
+        s.lanes[i].pkts[0] //= SmallPkt( i & 0xf, 0x1000 + i )
+        s.lanes[i].pkts[1] //= SmallPkt( ( i + 5 ) & 0xf, 0x2000 + i )
+      @update_ff
+      def up_ff():
+        if s.reset:
+          s.idx <<= 0
+          s.acc <<= 0
+          for k in range( 8 ):
+            s.mem[k] <<= k + 1
+        else:
+          s.idx <<= s.idx + 1
+          s.mem[ s.idx ] <<= s.lanes[0].out + zext( s.lanes[0].pkt_out.val, 32 )
+          s.acc <<= s.acc ^ s.mem[ ( s.idx + 3 ) & 7 ] ^ s.lanes[7].out
+
+  ref = Top( 8 ); ref.apply( DefaultPassGroup() ); ref.sim_reset()
+  dut = Top( 8 ); dut.apply( RustCompiledPassGroup() ); dut.sim_reset()
+  for _ in range( 40 ):
+    ref.sim_tick()
+  dut.sim_tick_n( 40 )
+  assert int( dut.acc ) == int( ref.acc )
+
+
+def test_multicore_riscv_4core_parity():
+  from benchmarks.multicore_riscv import MultiCoreRiscvTop
+  ref = MultiCoreRiscvTop( 4 ); ref.elaborate(); ref.apply( DefaultPassGroup() ); ref.sim_reset()
+  dut = MultiCoreRiscvTop( 4 ); dut.elaborate(); dut.apply( RustCompiledPassGroup() ); dut.sim_reset()
+  for _ in range( 500 ):
+    ref.sim_tick()
+  dut.sim_tick_n( 500 )
+  assert int( dut.sig_out ) == int( ref.sig_out )
+  assert int( dut.total_commits ) == int( ref.total_commits )
+  assert dut._sim.rust_stats["rolled_batches"] >= 50

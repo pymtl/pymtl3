@@ -446,6 +446,17 @@ def build_benchmark(name):
         True,
         "Extra-large 4,000-stage register+adder chain (8,001 blocks)",
     )
+  if name.startswith("riscv_multicore_"):
+    nc = int(name.split("_")[-1])
+    from benchmarks.multicore_riscv import MultiCoreRiscvTop
+    cyc = 2000 if nc <= 4 else (1000 if nc <= 8 else 500)
+    return (
+        "pure_rtl",
+        lambda nc=nc: MultiCoreRiscvTop(num_cores=nc),
+        cyc,
+        True,
+        f"Mamba DAC'18-style {nc}-core 5-stage RTL RISC-V multicore running matmul",
+    )
   raise ValueError(f"Unknown benchmark: {name}")
 
 
@@ -461,6 +472,8 @@ ALL_BENCHMARKS = [
     "systolic_16x16",
     "butterfly_256",
     "large_netlist_4000",
+    "riscv_multicore_1",
+    "riscv_multicore_32",
 ]
 
 LARGE_BENCHMARKS = [

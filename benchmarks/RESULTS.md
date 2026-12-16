@@ -61,3 +61,21 @@
 > - `proc_cl_vvadd` is pure cycle-level (CL) Python and cannot be translated to SystemVerilog/Chisel (`—`).
 > - `scc_arbiter_ring` contains a static combinational ring broken dynamically at runtime; Chisel translates it to valid Scala, while CIRCT `firtool` rejects static combinational cycles per FIRRTL Specification §2.3 (`—`).
 > - Every engine produced the **exact same bit-level output signature / memory hash and cycle count** as `py-default`.
+
+---
+
+## Mamba (DAC 2018) RISC-V Multicore Scalability Case Study (1–32 Cores)
+
+Reproduces Section 5 & Figure 4 of the classic Mamba paper (Jiang et al., DAC 2018) using 1–32 unmodified 5-stage pipelined TinyRV0 RISC-V RTL cores (`ProcRTL` + `NullXcelRTL` + `SimpleMemRTL`, `benchmarks/multicore_riscv.py`, `benchmarks/multicore_study.py`) running a parallel integer matrix multiplication kernel with 100% bit-exact parity across all 8 engines.
+
+| Cores | `py-mamba` CPS | `py-verilator` CPS (Setup) | `verilator-native` CPS (Setup) | `rust-compiled` Tick / Batch (Setup) | `cpp-compiled` Tick / Batch (Setup) | Batch `CPS × C` (R / C / VN / PyV) |
+|---:|---:|---:|---:|---:|---:|---:|
+| **1** | 3.5K/s | 324.9K/s (2.17s) | 16.11M/s (2.07s) | 10.61M / **18.37M/s** (56ms) | 13.28M / **24.04M/s** (307ms) | **18.4M** / **24.0M** / 16.1M / 0.32M |
+| **2** | 1.7K/s | 316.6K/s (2.34s) | 10.15M/s (2.16s) | 5.85M / 7.45M/s (111ms) | 7.15M / 9.70M/s (583ms) | 14.9M / 19.4M / 20.3M / 0.63M |
+| **4** | 883/s | 293.9K/s (2.68s) | 5.10M/s (2.29s) | 2.31M / 2.57M/s (155ms) | 3.31M / 3.58M/s (1.21s) | 10.3M / 14.3M / 20.4M / 1.18M |
+| **8** | 425/s | 285.5K/s (3.42s) | 2.34M/s (2.62s) | 1.28M / 1.31M/s (336ms) | 1.56M / 1.61M/s (1.91s) | 10.5M / 12.9M / 18.7M / 2.28M |
+| **16** | 213/s | 238.2K/s (5.12s) | 1.17M/s (3.29s) | 649.3K / 684.1K/s (669ms) | 746.3K / 780.4K/s (2.97s) | 10.9M / 12.5M / 18.6M / 3.81M |
+| **32** | 97/s | 194.0K/s (8.89s) | 554.1K/s (4.52s) | 316.4K / 334.4K/s (**1.46s**) | 351.7K / 350.7K/s (4.71s) | 10.7M / 11.2M / 17.7M / 6.21M |
+
+- **1-Core RISC-V**: Both `cpp-compiled-batch` (**24.04M/s**, **1.49×** > `verilator-native`, **74×** > `py-verilator`, **6,869×** > `py-mamba`) and `rust-compiled-batch` (**18.37M/s**, **1.14×** > `verilator-native`, **56.5×** > `py-verilator`, **37×** faster setup) outperform standalone zero-Python Verilator `-O3 -mcpu=native`.
+- **32-Core RISC-V**: Template-Grouped Kahn Condensation Scheduling + branchless small-Mux & `sext` lowering roll 68–69 homogeneous block templates per core, yielding flat linear scaling (`10.3–10.9M` core-cycles/s in Rust, `11.2–14.3M` in C++17), **3,447×–3,626×** speedup over `py-mamba`, **1.72×–1.81×** over `py-verilator`, and higher wall-clock Average CPS (including compile+elab setup) than `verilator-native` on all 32-core runs up to **2.58M cycles** (82.5M core-cycles) via Rust's **3.1×** faster cold build (`1.46s` vs `4.52s`).

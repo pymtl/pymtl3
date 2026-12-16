@@ -224,8 +224,12 @@ class CppKernelBuilder:
 
     # Try 32-bit native lowering first (unlocks 4-wide NEON/AVX2 SIMD with zero masks!),
     # falling back seamlessly to 64-bit lowering if any operand exceeds 32 bits.
-    code_obj = getattr(blk, "__code__", None)
-    code_id = (code_obj.co_filename, code_obj.co_firstlineno, code_obj.co_name) if code_obj else id(blk)
+    bname = getattr(blk, "__name__", "")
+    if bname.startswith("_lambda__"):
+      code_id = ("_lambda__", re.sub(r"_\d+(?=_)", "_*", bname))
+    else:
+      code_obj = getattr(blk, "__code__", None)
+      code_id = (code_obj.co_filename, code_obj.co_firstlineno, code_obj.co_name) if code_obj else id(blk)
 
     for use_u32 in (True, False):
       compiler = _BlockCompiler(self, hostobj, env, is_ff, use_u32=use_u32)
@@ -1130,6 +1134,9 @@ class _BlockCompiler:
         elif kind == "const_u64":
           _, val, _ = src_leaf
           lines.append(f"@@{tag}:{pidx}@@ = {_int_lit(val, self.use_u32)};")
+        elif kind == "expr":
+          _, ecode, _ = src_leaf
+          lines.append(f"@@{tag}:{pidx}@@ = {ecode};")
         else:
           raise UnsupportedRTL(f"Unexpected struct leaf for <=64b: {kind}")
       else:
@@ -1157,6 +1164,10 @@ class _BlockCompiler:
       _, src_ptr, _ = src_leaf
       fn = "bits_write_next_u64" if non_blocking else "bits_write_u64"
       return [f"{fn}({dst_ptr}, bits_read_u64({src_ptr}));"]
+    if kind == "expr":
+      _, ecode, _ = src_leaf
+      fn = "bits_write_next_u64" if non_blocking else "bits_write_u64"
+      return [f"{fn}({dst_ptr}, {ecode});"]
     if kind == "wide_slot":
       _, src_ptr, _ = src_leaf
       fn = "bits_copy_to_next" if non_blocking else "bits_copy_val"
@@ -1334,6 +1345,78 @@ class _BlockCompiler:
     u32 = self.use_u32
     ok_base, base = self._try_resolve_py_obj(node.value)
     if ok_base and isinstance(base, list):
+      # Lower small constant-size Bits mux reads (e.g., Mux(Bits32, 2..4)) to a
+      # branchless conditional select tree instead of an indirect array lookup.
+      # Avoids `has_dynamic_array` so all Mux blocks roll into SIMD loops!
+      if 1 <= len(base) <= 4 and all(isinstance(x, Bits) for x in base):
+        nb = base[0].nbits
+        if all(x.nbits == nb for x in base) and nb <= 64:
+          if u32 and nb > 32:
+            raise _Need64Bit()
+          idx_expr = self._compile_expr(node.slice)
+          if idx_expr.is_wide_slot or idx_expr.struct_leaves is not None:
+            raise UnsupportedRTL("non-scalar list index")
+          p_codes = []
+          for x in base:
+            pidx = self._intern_param(x)
+            self.read_ids.add(id(x))
+            p_codes.append(f"@@R:{pidx}@@")
+          n_el = len(base)
+          if n_el == 1:
+            return _Expr(p_codes[0], nb)
+          ic = idx_expr.code
+          if n_el == 2:
+            return _Expr(f"(({ic}) ? ({p_codes[1]}) : ({p_codes[0]}))", nb)
+          if n_el == 3:
+            z0 = _int_lit(0, u32)
+            z1 = _int_lit(1, u32)
+            return _Expr(
+                f"((({ic}) == {z0}) ? ({p_codes[0]}) : ((({ic}) == {z1}) ? ({p_codes[1]}) : ({p_codes[2]})))",
+                nb,
+            )
+          m1 = _int_lit(1, u32)
+          m2 = _int_lit(2, u32)
+          lo_p = f"((({ic}) & {m1}) ? ({p_codes[1]}) : ({p_codes[0]}))"
+          hi_p = f"((({ic}) & {m1}) ? ({p_codes[3]}) : ({p_codes[2]}))"
+          return _Expr(f"((({ic}) & {m2}) ? ({hi_p}) : ({lo_p}))", nb)
+      if 1 <= len(base) <= 4 and all(is_bitstruct_inst(x) for x in base):
+        all_leaves = [_flatten_bitstruct_leaves(x, self.CppBitsCls) for x in base]
+        nfields = len(all_leaves[0])
+        if all(len(lf) == nfields for lf in all_leaves) and all(
+            lf.nbits <= 64 for row in all_leaves for lf in row
+        ):
+          if u32 and any(lf.nbits > 32 for row in all_leaves for lf in row):
+            raise _Need64Bit()
+          idx_expr = self._compile_expr(node.slice)
+          if idx_expr.is_wide_slot or idx_expr.struct_leaves is not None:
+            raise UnsupportedRTL("non-scalar list index")
+          ic = idx_expr.code
+          n_el = len(base)
+          s_leaves = []
+          for fidx in range(nfields):
+            col = [row[fidx] for row in all_leaves]
+            nb = col[0].nbits
+            p_codes = []
+            for x in col:
+              pidx = self._intern_param(x)
+              self.read_ids.add(id(x))
+              p_codes.append(f"@@R:{pidx}@@")
+            if n_el == 1:
+              ex = p_codes[0]
+            elif n_el == 2:
+              ex = f"(({ic}) ? ({p_codes[1]}) : ({p_codes[0]}))"
+            elif n_el == 3:
+              z0 = _int_lit(0, u32)
+              z1 = _int_lit(1, u32)
+              ex = f"((({ic}) == {z0}) ? ({p_codes[0]}) : ((({ic}) == {z1}) ? ({p_codes[1]}) : ({p_codes[2]})))"
+            else:
+              m1 = _int_lit(1, u32)
+              m2 = _int_lit(2, u32)
+              lo_p = f"((({ic}) & {m1}) ? ({p_codes[1]}) : ({p_codes[0]}))"
+              hi_p = f"((({ic}) & {m1}) ? ({p_codes[3]}) : ({p_codes[2]}))"
+              ex = f"((({ic}) & {m2}) ? ({hi_p}) : ({lo_p}))"
+            s_leaves.append(("expr", ex, nb))
+          return _Expr(struct_leaves=s_leaves)
       arr = self._register_signal_array(base)
       idx_expr = self._compile_expr(node.slice)
       if idx_expr.is_wide_slot or idx_expr.struct_leaves is not None:
@@ -1496,14 +1579,20 @@ class _BlockCompiler:
       return _Expr(f"({val.code})", w)
 
     if fn_obj is sext:
-      if u32:
-        raise _Need64Bit()
       if len(node.args) != 2 or node.keywords:
         raise UnsupportedRTL("invalid sext call")
       val = self._compile_expr(node.args[0])
       w = self._resolve_width_arg(node.args[1])
       if val.is_wide_slot or val.struct_leaves or val.nbits is None or w > 64:
         raise UnsupportedRTL("wide or untyped sext")
+      if u32:
+        if w > 32:
+          raise _Need64Bit()
+        if val.nbits >= w:
+          return _Expr(f"({val.code})" if w == 32 else f"(({val.code}) & {_mask_lit(w, True)})", w)
+        sbit = f"0x{(1 << (val.nbits - 1)):x}U"
+        sex = f"((({val.code}) ^ {sbit}) - {sbit})"
+        return _Expr(sex if w == 32 else f"({sex} & {_mask_lit(w, True)})", w)
       return _Expr(f"sext_u64({val.code}, {val.nbits}, {w})", w)
 
     if fn_obj is trunc:

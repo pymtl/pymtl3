@@ -883,7 +883,7 @@ class RustPrepareSimPass( PrepareSimPass ):
         else:
           ir = builder.try_compile_block( blk, is_ff=False )
           if ir is not None:
-            bir = RustBlockIR( blk, False, ir, builder.signal_list, flip_ids )
+            bir = RustBlockIR( blk, False, ir, builder.signal_list, flip_ids, tables=builder.tables )
             toks.append( ( "block_ir", bir ) )
           else:
             has_py_blocks = True
@@ -933,7 +933,7 @@ class RustPrepareSimPass( PrepareSimPass ):
     for ff_blk in top._sched.schedule_ff:
       ir = builder.try_compile_block( ff_blk, is_ff=True )
       if ir is not None:
-        bir = RustBlockIR( ff_blk, True, ir, builder.signal_list, flip_ids )
+        bir = RustBlockIR( ff_blk, True, ir, builder.signal_list, flip_ids, tables=builder.tables )
         ff_core_p1.append( ( "block_ir", bir ) )
       else:
         has_py_blocks = True

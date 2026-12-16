@@ -18,6 +18,86 @@ from pymtl3.passes.errors import PassOrderError
 from pymtl3.passes.sim.GenDAGPass import GenDAGPass
 
 
+_IDX_STRIP_RE = re.compile(r"\[\d+\]")
+_LAMBDA_IDX_RE = re.compile(r"_\d+(?=_)")
+
+
+def _template_kahn_order(scc_plan, edges, nodes, top, net_specs):
+  """Reorder condensation SCC DAG vertices via Template-Grouped Kahn's
+  algorithm so replicated submodule/core instances sharing (code_key, role_path)
+  are scheduled consecutively in natural index order."""
+  n_sccs = len(scc_plan)
+  if n_sccs <= 1:
+    return scc_plan
+
+  node_to_scc = {}
+  for cid, (_is_scc, id_list) in enumerate(scc_plan):
+    for nid in id_list:
+      node_to_scc[nid] = cid
+
+  adj = [set() for _ in range(n_sccs)]
+  indeg = [0] * n_sccs
+  for u, v in edges:
+    cu = node_to_scc[u]
+    cv = node_to_scc[v]
+    if cu != cv and cv not in adj[cu]:
+      adj[cu].add(cv)
+      indeg[cv] += 1
+
+  role_of = []
+  nat_of = []
+  for cid, (is_scc, id_list) in enumerate(scc_plan):
+    if is_scc:
+      role_of.append((0, "scc", ""))
+      nat_of.append((cid,))
+    else:
+      blk = nodes[id_list[0]]
+      if blk in net_specs:
+        role_of.append((0, "net", ""))
+        nat_of.append(_natural_key(getattr(blk, "__name__", "")))
+      else:
+        try:
+          host = repr(top.get_update_block_host_component(blk))
+        except Exception:
+          host = ""
+        bname = getattr(blk, "__name__", "")
+        if bname.startswith("_lambda__"):
+          ck = ("_lambda__", _LAMBDA_IDX_RE.sub("_*", bname))
+        else:
+          code = getattr(blk, "__code__", None)
+          ck = (code.co_filename, code.co_firstlineno, code.co_name) if code else ("", 0, bname)
+        rpath = _IDX_STRIP_RE.sub("[*]", host)
+        role_of.append((1, ck, rpath))
+        nat_of.append((_natural_key(host), _natural_key(bname)))
+
+  buckets = {}
+  for cid in range(n_sccs):
+    if indeg[cid] == 0:
+      buckets.setdefault(role_of[cid], []).append(cid)
+
+  ordered = []
+  net_key = (0, "net", "")
+  scc_key = (0, "scc", "")
+  while buckets:
+    if net_key in buckets:
+      chosen = net_key
+    elif scc_key in buckets:
+      chosen = scc_key
+    else:
+      chosen = max(buckets.keys(), key=lambda r: (len(buckets[r]), -buckets[r][0]))
+    cids = buckets.pop(chosen)
+    cids.sort(key=lambda c: nat_of[c])
+    for cid in cids:
+      ordered.append(scc_plan[cid])
+      for nxt in adj[cid]:
+        indeg[nxt] -= 1
+        if indeg[nxt] == 0:
+          buckets.setdefault(role_of[nxt], []).append(nxt)
+
+  assert len(ordered) == n_sccs, "Condensation DAG cycle detected"
+  return ordered
+
+
 class _NetBlkPlaceholder:
   """Lightweight DAG node representing a wire net (avoids Python exec/compile)."""
   __slots__ = ("__name__", "writer", "readers")
@@ -143,10 +223,11 @@ class CppSchedulePass(BasePass):
 
     # Run C++ Kosaraju SCC + condensation topo sort + intra-SCC BFS
     scc_plan = cpp_ext.schedule_sccs(len(nodes), edges, node_names)
+    net_specs = getattr(top._dag, "cpp_net_specs", {})
+    scc_plan = _template_kahn_order(scc_plan, edges, nodes, top, net_specs)
 
     constraint_objs = top._dag.constraint_objs
     onces = top.get_all_update_once()
-    net_specs = getattr(top._dag, "cpp_net_specs", {})
 
     cpp_update_ir = []
     # Also keep a flat update_schedule attribute for compatibility with tracing passes
@@ -231,7 +312,8 @@ class CppSchedulePass(BasePass):
         host = ""
       code = getattr(blk, "__code__", None)
       code_key = (code.co_filename, code.co_firstlineno, code.co_name) if code else ("", 0, getattr(blk, "__name__", ""))
-      return (getattr(blk, "__name__", ""), code_key, _natural_key(host))
+      rpath = _IDX_STRIP_RE.sub("[*]", host)
+      return (getattr(blk, "__name__", ""), code_key, rpath, _natural_key(host))
     top._sched.schedule_ff = sorted(top.get_all_update_ff(), key=_ff_key)
 
   def schedule_posedge_flip(self, top):
