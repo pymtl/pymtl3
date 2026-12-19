@@ -54,17 +54,32 @@ ENGINES = [
 ]
 
 
-def _get_macho_text_bytes(paths):
-  """Sum __text section bytes across Mach-O object/shared files via `size -m`."""
+def _native_arch_flag():
+  """Return portable native CPU tuning flag matching CppCodegen.py."""
+  if platform.system() == "Darwin" and platform.machine() == "arm64":
+    return "-mcpu=native"
+  return "-march=native"
+
+
+def _get_text_bytes(paths):
+  """Sum executable text section bytes across Mach-O (macOS) or ELF (Linux) object files."""
   total = 0
+  is_darwin = platform.system() == "Darwin"
   for p in paths:
     if not os.path.isfile(p):
       continue
     try:
-      out = subprocess.check_output(["size", "-m", p], text=True, stderr=subprocess.DEVNULL)
-      for ln in out.splitlines():
-        if "Section __text:" in ln:
-          total += int(ln.split("Section __text:")[1].strip().split()[0])
+      if is_darwin:
+        out = subprocess.check_output(["size", "-m", p], text=True, stderr=subprocess.DEVNULL)
+        for ln in out.splitlines():
+          if "Section __text:" in ln:
+            total += int(ln.split("Section __text:")[1].strip().split()[0])
+      else:
+        out = subprocess.check_output(["size", "-A", p], text=True, stderr=subprocess.DEVNULL)
+        for ln in out.splitlines():
+          parts = ln.split()
+          if len(parts) >= 2 and parts[0].startswith(".text"):
+            total += int(parts[1])
     except Exception:
       pass
   return total
@@ -174,7 +189,7 @@ int main(int argc, char** argv) {{
           "-Wno-lint", "-Wno-UNOPTFLAT", "-Wno-BLKANDNBLK", "-Wno-WIDTH",
           "--prefix", prefix,
           "--top-module", top_mod,
-          "-CFLAGS", "-O3 -mcpu=native -std=c++20",
+          "-CFLAGS", f"-O3 {_native_arch_flag()} -std=c++20",
           sv_file, driver_cpp,
       ]
       subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -182,9 +197,9 @@ int main(int argc, char** argv) {{
       if cold_apply_ms < 0:
         cold_apply_ms = 0.0
 
-      # Measure eval-only __text size (excluding Verilator runtime verilated.o)
+      # Measure eval-only text size (excluding Verilator runtime verilated.o)
       root_objs = glob.glob(os.path.join(nv_dir, "obj_dir", f"{prefix}___024root*.o"))
-      code_bytes = _get_macho_text_bytes(root_objs)
+      code_bytes = _get_text_bytes(root_objs)
 
       rates = []
       sig = None
@@ -237,13 +252,12 @@ int main(int argc, char** argv) {{
       m.apply(Mamba2020(print_line_trace=False))
     elif engine == "py-verilator":
       m.set_metadata(VerilogTranslationImportPass.enable, True)
-      m.set_metadata(VerilogVerilatorImportPass_c_flags := None, None) if False else None
       from pymtl3.passes.backends.verilog import VerilogVerilatorImportPass
       m.set_metadata(VerilogVerilatorImportPass.vl_W_lint, False)
       m.set_metadata(VerilogVerilatorImportPass.vl_W_style, False)
       m.set_metadata(VerilogVerilatorImportPass.vl_W_fatal, False)
       m.set_metadata(VerilogVerilatorImportPass.vl_xinit, "zeros")
-      m.set_metadata(VerilogVerilatorImportPass.c_flags, "-O3 -mcpu=native")
+      m.set_metadata(VerilogVerilatorImportPass.c_flags, f"-O3 {_native_arch_flag()}")
       m = VerilogTranslationImportPass()(m)
       m.apply(DefaultPassGroup(linetrace=False))
     elif engine in ("rust-compiled", "rust-compiled-batch"):
@@ -303,7 +317,7 @@ int main(int argc, char** argv) {{
       st = getattr(m._sim, "cpp_stats", {})
       rolled_batches = int(st.get("rolled_batches", 0))
       sos = glob.glob(os.path.join(work_dir, "*.so"))
-      code_bytes = _get_macho_text_bytes(sos)
+      code_bytes = _get_text_bytes(sos)
 
     if engine == "py-verilator":
       finalize_verilator(m)

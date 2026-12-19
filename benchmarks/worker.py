@@ -6,8 +6,9 @@ Subprocess worker that runs a single (benchmark, engine) configuration
 in an isolated Python process and outputs JSON timing & verification data.
 
 Supported engines:
-  - py-default          : Pure-Python PyMTL3 DefaultPassGroup + PythonBits
-  - py-mamba            : Pure-Python PyMTL3 Mamba2020 + PythonBits
+  - py-default          : Pure-Python PyMTL3 DefaultPassGroup + PythonBits (CPython)
+  - py-mamba            : Pure-Python PyMTL3 Mamba2020 + PythonBits on CPython
+                          (note: Mamba2020 was co-designed for PyPy's tracing JIT + RPython Bits)
   - py-verilator        : PyMTL3 VerilogTranslationImportPass (-O3) + DefaultPassGroup
   - chisel-verilator    : PyMTL3 -> Chisel 7 -> CIRCT firtool -> Verilator (-O3)
   - rust-runtime        : yo-rust-sim RustSimPassGroup + pymtl3._rust.Bits (zero-JIT)
@@ -27,6 +28,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import statistics
 import sys
 import time
@@ -49,6 +51,13 @@ from pymtl3.passes.sim_rust import RustCompiledPassGroup, RustSimPassGroup
 from pymtl3.stdlib.test_utils.test_helpers import finalize_verilator
 
 from benchmarks.models import build_benchmark
+
+
+def _native_arch_flag():
+  """Return portable native CPU tuning flag matching CppCodegen.py."""
+  if platform.system() == "Darwin" and platform.machine() == "arm64":
+    return "-mcpu=native"
+  return "-march=native"
 
 
 def get_pass_group(engine, cache_dir=None):
@@ -155,7 +164,7 @@ int main(int argc, char** argv) {{
           "-Wno-lint", "-Wno-UNOPTFLAT", "-Wno-BLKANDNBLK", "-Wno-WIDTH",
           "--prefix", prefix,
           "--top-module", top_mod,
-          "-CFLAGS", "-O3 -mcpu=native -std=c++20",
+          "-CFLAGS", f"-O3 {_native_arch_flag()} -std=c++20",
           sv_file, driver_cpp,
       ]
       res = subprocess.run(cmd, capture_output=True, text=True)

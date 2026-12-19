@@ -215,7 +215,7 @@ def main():
       f"- **Toolchains**: {vl_ver} | {rustc_ver} | {chisel_info}",
       f"- **Methodology**: median of {args.repeats} steady-state runs per configuration in isolated subprocesses; bit-exact output signature verified across all engines on every workload.",
       "- **Engines**:",
-      "  - `py-default` / `py-mamba`: Pure-Python PyMTL3 (`DefaultPassGroup` / `Mamba2020`, `PYMTL_BITS=1`)",
+      "  - `py-default` / `py-mamba` (CPython): Pure-Python PyMTL3 (`DefaultPassGroup` / `Mamba2020`, `PYMTL_BITS=1` on CPython; note that `Mamba2020`'s trace-breaking/unrolling passes were co-designed for PyPy's tracing JIT + RPython `Bits` in DAC'18, so on CPython `py-mamba` matches `py-default`)",
       "  - `py-verilator`: PyMTL3 `VerilogTranslationImportPass` (`-O3`) + `DefaultPassGroup`",
       "  - `chisel-verilator`: PyMTL3 `ChiselTranslationPass` → `scala-cli` + Chisel 7 + CIRCT `firtool` → `VerilogVerilatorImportPass` (`-O3`) + `DefaultPassGroup`",
       "  - `rust-runtime` / `rust-compiled` / `rust-compiled-batch`: `yo-rust-sim` (`RustSimPassGroup` zero-JIT / `RustCompiledPassGroup` Cranelift JIT `sim_tick` & `sim_tick_n`)",
@@ -223,7 +223,7 @@ def main():
       "",
       "## 1. Per-Cycle `sim_tick()` Throughput (Cycles / Second & Speedup vs `py-default`)",
       "",
-      "| Benchmark | Type | Cycles | `py-default` | `py-mamba` | `rust-runtime` | `cpp-runtime` | `rust-compiled` | `cpp-compiled` | `py-verilator` (-O3) | `chisel-verilator` (-O3) |",
+      "| Benchmark | Type | Cycles | `py-default` | `py-mamba` (CPython) | `rust-runtime` | `cpp-runtime` | `rust-compiled` | `cpp-compiled` | `py-verilator` (-O3) | `chisel-verilator` (-O3) |",
       "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
   ]
 

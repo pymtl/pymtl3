@@ -165,20 +165,28 @@ try:
   m.apply(CppPrepareSimPass(compile_rtl=True, print_line_trace=False, cache_dir=cdir, **kw))
   apply_ms = (time.perf_counter() - t0) * 1000.0
 
-  # Measure exact __text section bytes of generated .so via `otool -l`
+  # Measure exact executable text section bytes of generated .so (Mach-O on macOS, ELF on Linux)
+  import platform as _plat
   code_bytes = 0
   for fn in os.listdir(cdir):
     if fn.endswith(".so"):
       p = os.path.join(cdir, fn)
-      out = subprocess.check_output(["otool", "-l", p], text=True)
-      lines = out.splitlines()
-      for idx, ln in enumerate(lines):
-        if "sectname __text" in ln:
-          for j in range(idx + 1, min(idx + 6, len(lines))):
-            if lines[j].strip().startswith("size "):
-              code_bytes = int(lines[j].strip().split()[1], 16)
-              break
-          break
+      if _plat.system() == "Darwin":
+        out = subprocess.check_output(["otool", "-l", p], text=True)
+        lines = out.splitlines()
+        for idx, ln in enumerate(lines):
+          if "sectname __text" in ln:
+            for j in range(idx + 1, min(idx + 6, len(lines))):
+              if lines[j].strip().startswith("size "):
+                code_bytes = int(lines[j].strip().split()[1], 16)
+                break
+            break
+      else:
+        out = subprocess.check_output(["size", "-A", p], text=True)
+        for ln in out.splitlines():
+          parts = ln.split()
+          if len(parts) >= 2 and parts[0].startswith(".text"):
+            code_bytes += int(parts[1])
       break
 
   m.sim_reset()
@@ -308,18 +316,27 @@ try:
   m.apply(CppSchedulePass())
   m.apply(CppPrepareSimPass(compile_rtl=True, print_line_trace=False, cache_dir=cdir))
   apply_ms = (time.perf_counter() - t0) * 1000.0
+  import platform as _plat
   code_bytes = 0
   for fn in os.listdir(cdir):
     if fn.endswith(".so"):
-      out = subprocess.check_output(["otool", "-l", os.path.join(cdir, fn)], text=True)
-      lines = out.splitlines()
-      for idx, ln in enumerate(lines):
-        if "sectname __text" in ln:
-          for j in range(idx + 1, min(idx + 6, len(lines))):
-            if lines[j].strip().startswith("size "):
-              code_bytes = int(lines[j].strip().split()[1], 16)
-              break
-          break
+      p = os.path.join(cdir, fn)
+      if _plat.system() == "Darwin":
+        out = subprocess.check_output(["otool", "-l", p], text=True)
+        lines = out.splitlines()
+        for idx, ln in enumerate(lines):
+          if "sectname __text" in ln:
+            for j in range(idx + 1, min(idx + 6, len(lines))):
+              if lines[j].strip().startswith("size "):
+                code_bytes = int(lines[j].strip().split()[1], 16)
+                break
+            break
+      else:
+        out = subprocess.check_output(["size", "-A", p], text=True)
+        for ln in out.splitlines():
+          parts = ln.split()
+          if len(parts) >= 2 and parts[0].startswith(".text"):
+            code_bytes += int(parts[1])
       break
   m.sim_reset()
   tick = m.sim_tick
@@ -434,34 +451,44 @@ int main(int argc, char** argv) {{{{
 '''
   with open("sim_main.cpp", "w") as f:
     f.write(driver)
+  import platform as _plat
+  arch_flag = "-mcpu=native" if (_plat.system() == "Darwin" and _plat.machine() == "arm64") else "-march=native"
   subprocess.run(
     ["verilator", "--cc", "--exe", "--build", "-j", "0",
      "-O3", "--x-assign", "fast", "--x-initial", "0", "--noassert",
      "-Wno-lint", "-Wno-UNOPTFLAT", "-Wno-BLKANDNBLK", "-Wno-WIDTH",
      "--prefix", f"V{{top_name}}",
      "--top-module", top_name,
-     "-CFLAGS", "-O3 -mcpu=native -std=c++20",
+     "-CFLAGS", f"-O3 {{arch_flag}} -std=c++20",
      vfile, "sim_main.cpp"],
     check=True, capture_output=True, text=True
   )
   cold_ms = (time.perf_counter() - t0) * 1000.0
   exe = os.path.join("obj_dir", f"V{{top_name}}")
-  def _otool_text_bytes(path):
-    out_ot = subprocess.check_output(["otool", "-l", path], text=True)
-    lines = out_ot.splitlines()
-    for idx, ln in enumerate(lines):
-      if "sectname __text" in ln:
-        for j in range(idx + 1, min(idx + 6, len(lines))):
-          if lines[j].strip().startswith("size "):
-            return int(lines[j].strip().split()[1], 16)
-    return 0
-  total_exe_bytes = _otool_text_bytes(exe)
-  # Apples-to-apples: sum __text of Verilator-generated model object files ONLY
+  def _obj_text_bytes(path):
+    if _plat.system() == "Darwin":
+      out_ot = subprocess.check_output(["otool", "-l", path], text=True)
+      lines = out_ot.splitlines()
+      for idx, ln in enumerate(lines):
+        if "sectname __text" in ln:
+          for j in range(idx + 1, min(idx + 6, len(lines))):
+            if lines[j].strip().startswith("size "):
+              return int(lines[j].strip().split()[1], 16)
+      return 0
+    out_sz = subprocess.check_output(["size", "-A", path], text=True)
+    tot = 0
+    for ln in out_sz.splitlines():
+      parts = ln.split()
+      if len(parts) >= 2 and parts[0].startswith(".text"):
+        tot += int(parts[1])
+    return tot
+  total_exe_bytes = _obj_text_bytes(exe)
+  # Apples-to-apples: sum text bytes of Verilator-generated model object files ONLY
   # (excluding cold statically linked verilated*.o runtime and sim_main.o).
   eval_code_bytes = 0
   for fn in os.listdir("obj_dir"):
     if fn.endswith(".o") and fn.startswith(f"V{{top_name}}") and "sim_main" not in fn:
-      eval_code_bytes += _otool_text_bytes(os.path.join("obj_dir", fn))
+      eval_code_bytes += _obj_text_bytes(os.path.join("obj_dir", fn))
   code_bytes = eval_code_bytes if eval_code_bytes > 0 else total_exe_bytes
   run_out = subprocess.check_output([exe], text=True)
   for ln in run_out.splitlines():
