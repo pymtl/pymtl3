@@ -89,3 +89,15 @@ Placeholder passes
    passes-placeholder-meta
 
 :doc:`Metadata reference <passes-placeholder-meta>`
+
+gem5 SimObject co-simulation pass
+---------------------------------
+
+.. toctree::
+   :maxdepth: 1
+   :hidden:
+   :caption: gem5 SimObject co-simulation
+
+   passes-gem5-cosim
+
+:doc:`User guide & reference <passes-gem5-cosim>`
