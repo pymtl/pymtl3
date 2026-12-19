@@ -53,7 +53,7 @@ Generated gem5 EXTRAS SimObject Package (<output_dir>/)
 
 | Backend | Supported Models | External Tools | Runtime Overhead | Key Use Case |
 |---|---|---|---|---|
-| **`sim_cpp`** | Pure RTL | None (uses PyMTL3's `sim_cpp` pass + gem5's C++17 compiler) | Zero Python, zero IPC (native C++17) | Fast multicore RTL + gem5 Ruby co-simulation without Verilator |
+| **`sim_cpp`** | Pure RTL | None (uses PyMTL3's `sim_cpp` pass + gem5's C++17 compiler) | Zero Python, zero IPC (native C++17; auto-supports v1 `CppBitsObject` and v2 split-width flat-arena ABI) | Fast multicore RTL + gem5 Ruby co-simulation without Verilator |
 | **`verilator`** | Pure RTL | Verilator (`>= 4.x` / `5.x`) | Zero Python, zero IPC (native C++) | RTL models requiring Verilator VCD waveforms or SystemVerilog blackboxes |
 | **`python_ipc`** | **CL, RTL, hybrid** | None (POSIX pipes) | 1 pipe exchange/cycle | Arbitrary PyMTL3 CL models (`ProcCL`, `@update_once`, method ports); works even when gem5 and PyMTL3 use different Python versions |
 | **`python_embed`** | **CL, RTL, hybrid** | None (uses gem5's pybind11) | In-process Python call/cycle | CL/hybrid models when gem5's embedded Python has PyMTL3 installed |

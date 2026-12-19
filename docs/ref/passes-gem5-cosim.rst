@@ -19,7 +19,9 @@ backends:
 * ``sim_cpp`` *(RTL)*: Exports PyMTL3's own ``pymtl3.passes.sim_cpp`` C++17
   compiled kernels into a standalone, zero-Python, zero-Verilator C++17 model
   class instantiated inside the gem5 SimObject (multi-instance safe for
-  multicore systems).
+  multicore systems). Automatically detects and targets either the v1
+  ``CppBitsObject`` ABI or the v2 split-width flat-arena ABI (loop rolling,
+  comb-to-FF fusion, 32-bit native lowering, and bulk ``memcpy`` flips).
 * ``verilator`` *(RTL)*: Runs ``VerilogTranslationPass`` + Verilator to produce
   a pure-C++ RTL static library isolated from gem5's ``-Werror`` flags, with
   optional Verilator VCD tracing.
