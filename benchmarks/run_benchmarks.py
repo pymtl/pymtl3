@@ -22,6 +22,9 @@ Engines compared:
 Usage:
   .venv/bin/python benchmarks/run_benchmarks.py
   .venv/bin/python benchmarks/run_benchmarks.py --benches pipeline_64 proc_rtl_vvadd
+
+Author : Moyang Wang
+  Date : Dec 15, 2026
 """
 import argparse
 import json
@@ -44,6 +47,7 @@ ENGINES = [
     ("py-default",          {"PYMTL_BITS": "1", "PYMTL_CPP_BITS": "0"}),
     ("py-mamba",            {"PYMTL_BITS": "1", "PYMTL_CPP_BITS": "0"}),
     ("py-verilator",        {"PYMTL_BITS": "1", "PYMTL_CPP_BITS": "0"}),
+    ("verilator-native",    {"PYMTL_BITS": "1", "PYMTL_CPP_BITS": "0"}),
     ("chisel-verilator",    {"PYMTL_BITS": "1", "PYMTL_CPP_BITS": "0"}),
     ("rust-runtime",        {"PYMTL_BITS": "0", "PYMTL_CPP_BITS": "0"}),
     ("rust-compiled",       {"PYMTL_BITS": "0", "PYMTL_CPP_BITS": "0"}),
@@ -157,6 +161,8 @@ def main():
           continue
         if eng_name == "py-verilator" and (not has_verilator or bench in VERILATOR_UNSUPPORTED):
           continue
+        if eng_name == "verilator-native" and (not has_verilator or kind != "pure_rtl"):
+          continue
         if eng_name == "chisel-verilator" and (not has_chisel or bench in CHISEL_UNSUPPORTED):
           continue
         if eng_name.startswith("rust-") and not has_rust:
@@ -183,7 +189,7 @@ def main():
               f" | compiled={st['compiled_blocks']}/{tot} blks"
               f" | cold={r['cold_apply_ms']:.0f}ms, warm={r['warm_apply_ms']:.1f}ms"
           )
-        elif eng_name in ("py-verilator", "chisel-verilator"):
+        elif eng_name in ("py-verilator", "verilator-native", "chisel-verilator"):
           extra = f" | cold={r['cold_apply_ms']:.0f}ms, cached={r['warm_apply_ms']:.1f}ms"
         elif eng_name in ("py-default", "rust-runtime", "cpp-runtime"):
           extra = f" | apply={r['warm_apply_ms']:.1f}ms"
@@ -209,7 +215,7 @@ def main():
       f"- **Toolchains**: {vl_ver} | {rustc_ver} | {chisel_info}",
       f"- **Methodology**: median of {args.repeats} steady-state runs per configuration in isolated subprocesses; bit-exact output signature verified across all engines on every workload.",
       "- **Engines**:",
-      "  - `py-default` / `py-mamba`: Pure-Python PyMTL3 (`DefaultPassGroup` / `Mamba2020`, `PYMTL_BITS=1`)",
+      "  - `py-default` / `py-mamba` (CPython): Pure-Python PyMTL3 (`DefaultPassGroup` / `Mamba2020`, `PYMTL_BITS=1` on CPython; note that `Mamba2020`'s trace-breaking/unrolling passes were co-designed for PyPy's tracing JIT + RPython `Bits` in DAC'18, so on CPython `py-mamba` matches `py-default`)",
       "  - `py-verilator`: PyMTL3 `VerilogTranslationImportPass` (`-O3`) + `DefaultPassGroup`",
       "  - `chisel-verilator`: PyMTL3 `ChiselTranslationPass` → `scala-cli` + Chisel 7 + CIRCT `firtool` → `VerilogVerilatorImportPass` (`-O3`) + `DefaultPassGroup`",
       "  - `rust-runtime` / `rust-compiled` / `rust-compiled-batch`: `yo-rust-sim` (`RustSimPassGroup` zero-JIT / `RustCompiledPassGroup` Cranelift JIT `sim_tick` & `sim_tick_n`)",
@@ -217,13 +223,14 @@ def main():
       "",
       "## 1. Per-Cycle `sim_tick()` Throughput (Cycles / Second & Speedup vs `py-default`)",
       "",
-      "| Benchmark | Type | Cycles | `py-default` | `py-mamba` | `rust-runtime` | `cpp-runtime` | `rust-compiled` | `cpp-compiled` | `py-verilator` (-O3) | `chisel-verilator` (-O3) |",
+      "| Benchmark | Type | Cycles | `py-default` | `py-mamba` (CPython) | `rust-runtime` | `cpp-runtime` | `rust-compiled` | `cpp-compiled` | `py-verilator` (-O3) | `chisel-verilator` (-O3) |",
       "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
   ]
 
   for bench, data in all_results.items():
     engs = data["engines"]
-    base = engs["py-default"]["cycles_per_sec"]
+    base = engs["py-default"]["cycles_per_sec"] if "py-default" in engs else next(iter(engs.values()))["cycles_per_sec"]
+    base_cyc = engs["py-default"]["cycles"] if "py-default" in engs else next(iter(engs.values()))["cycles"]
 
     def cell(name):
       if name not in engs:
@@ -233,7 +240,7 @@ def main():
       return f"{fmt_rate(cps)} (**{spd:.1f}x**)"
 
     md_lines.append(
-        f"| `{bench}` | {data['kind']} | {engs['py-default']['cycles']:,} "
+        f"| `{bench}` | {data['kind']} | {base_cyc:,} "
         f"| {fmt_rate(base)} (1.0x) | {cell('py-mamba')} "
         f"| {cell('rust-runtime')} | {cell('cpp-runtime')} "
         f"| {cell('rust-compiled')} | {cell('cpp-compiled')} "
@@ -244,15 +251,16 @@ def main():
       "",
       "## 2. Batched Pure-RTL `sim_tick_n(N)` Throughput (Zero Per-Cycle Python Overhead)",
       "",
-      "| Benchmark | Cycles | `py-default` | `rust-compiled` (`sim_tick_n`) | `cpp-compiled` (`sim_tick_n`) | `py-verilator` (`sim_tick`) | `chisel-verilator` (`sim_tick`) |",
-      "|---|---:|---:|---:|---:|---:|---:|",
+      "| Benchmark | Cycles | `py-default` | `rust-compiled` (`sim_tick_n`) | `cpp-compiled` (`sim_tick_n`) | `py-verilator` (`sim_tick`) | `verilator-native` (C++) | `chisel-verilator` (`sim_tick`) |",
+      "|---|---:|---:|---:|---:|---:|---:|---:|",
   ]
 
   for bench, data in all_results.items():
     if data["kind"] != "pure_rtl":
       continue
     engs = data["engines"]
-    base = engs["py-default"]["cycles_per_sec"]
+    base = engs["py-default"]["cycles_per_sec"] if "py-default" in engs else next(iter(engs.values()))["cycles_per_sec"]
+    base_cyc = engs["py-default"]["cycles"] if "py-default" in engs else next(iter(engs.values()))["cycles"]
 
     def cell(name):
       if name not in engs:
@@ -262,9 +270,9 @@ def main():
       return f"{fmt_rate(cps)} (**{spd:.1f}x**)"
 
     md_lines.append(
-        f"| `{bench}` | {engs['py-default']['cycles']:,} | {fmt_rate(base)} (1.0x) "
+        f"| `{bench}` | {base_cyc:,} | {fmt_rate(base)} (1.0x) "
         f"| {cell('rust-compiled-batch')} | {cell('cpp-compiled-batch')} "
-        f"| {cell('py-verilator')} | {cell('chisel-verilator')} |"
+        f"| {cell('py-verilator')} | {cell('verilator-native')} | {cell('chisel-verilator')} |"
     )
 
   md_lines += [

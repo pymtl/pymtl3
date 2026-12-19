@@ -36,21 +36,82 @@
 //   on `sim_tick()`, and `FastBatchPlan` runs `init_up` once followed by
 //   `n` native `[ff_only, up]` iterations on `sim_tick_n(n)`.
 //
-// Author : Yanghui Ou
-//   Date : Dec 11, 2026
+// Author : Yanghui Ou, Moyang Wang
+//   Date : Dec 11, 2026; Dec 15, 2026
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::collections::HashMap;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use pyo3::exceptions::{PyAssertionError, PyIndexError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyList, PyString, PyTuple};
 
-use crate::bits::{Bits, MAX_LIMBS};
+use crate::bits::{py_write_epoch, Bits, MAX_LIMBS};
 #[cfg(feature = "jit")]
 use crate::jit::{
   compile_segments, JitStorage, NativeKernelFn, SignalMeta, SignalPtrs,
 };
+#[cfg(feature = "jit")]
+use crate::jit_arena::{
+  compile_arena_bundle, ArenaJitStorage, ArenaRegion, ArenaSlot,
+  NativeArenaBatchFn, NativeArenaFn,
+};
+
+// 64-byte cache-line aligned heap buffer for Split-Width Flat SoA Arenas.
+#[cfg(feature = "jit")]
+struct AlignedBuf<T> {
+  ptr: NonNull<T>,
+  len: usize,
+}
+
+#[cfg(feature = "jit")]
+impl<T> AlignedBuf<T> {
+  fn empty() -> Self {
+    Self {
+      ptr: NonNull::dangling(),
+      len: 0,
+    }
+  }
+
+  fn new_zeroed(len: usize) -> Self {
+    if len == 0 {
+      return Self::empty();
+    }
+    let bytes = len * std::mem::size_of::<T>();
+    let align = 64usize.max(std::mem::align_of::<T>());
+    let layout = Layout::from_size_align(bytes, align)
+      .expect("Invalid aligned arena layout");
+    let raw = unsafe { alloc_zeroed(layout) as *mut T };
+    let ptr = NonNull::new(raw).expect("Arena allocation OOM");
+    Self { ptr, len }
+  }
+
+  #[inline(always)]
+  fn as_mut_ptr(&self) -> *mut T {
+    if self.len == 0 {
+      std::ptr::null_mut()
+    } else {
+      self.ptr.as_ptr()
+    }
+  }
+}
+
+#[cfg(feature = "jit")]
+impl<T> Drop for AlignedBuf<T> {
+  fn drop(&mut self) {
+    if self.len > 0 {
+      let bytes = self.len * std::mem::size_of::<T>();
+      let align = 64usize.max(std::mem::align_of::<T>());
+      let layout = Layout::from_size_align(bytes, align).unwrap();
+      unsafe {
+        dealloc(self.ptr.as_ptr() as *mut u8, layout);
+      }
+    }
+  }
+}
 
 //------------------------------------------------------------------------
 // Step Definitions
@@ -130,6 +191,11 @@ enum SimStep {
     fns: Vec<NativeKernelFn>,
     err_msg: String,
   },
+  #[cfg(feature = "jit")]
+  NativeArenaFns {
+    fns: Vec<NativeArenaFn>,
+    err_msg: String,
+  },
 }
 
 // Pure-RTL fast-path plans cached inside `RustSimEngine` when a model
@@ -145,6 +211,15 @@ struct FastTickPlan {
 struct FastBatchPlan {
   init_up: Vec<NativeKernelFn>,
   ff_up: Vec<NativeKernelFn>,
+  inport_idx: Option<usize>,
+  err_msg: String,
+}
+
+#[cfg(feature = "jit")]
+struct FastArenaPlan {
+  init_up: Vec<NativeArenaFn>,
+  tick_ff_up: Vec<NativeArenaFn>,
+  batch_fn: Option<NativeArenaBatchFn>,
   inport_idx: Option<usize>,
   err_msg: String,
 }
@@ -174,11 +249,52 @@ pub struct RustSimEngine {
   #[cfg(feature = "jit")]
   jit_storage: JitStorage,
 
+  // 64B-aligned Split-Width Flat SoA Arena storage & SIMD JIT state.
+  #[cfg(feature = "jit")]
+  arena_ff32_v: AlignedBuf<u32>,
+  #[cfg(feature = "jit")]
+  arena_ff32_nx: AlignedBuf<u32>,
+  #[cfg(feature = "jit")]
+  arena_comb32: AlignedBuf<u32>,
+  #[cfg(feature = "jit")]
+  arena_ff64_v: AlignedBuf<u64>,
+  #[cfg(feature = "jit")]
+  arena_ff64_nx: AlignedBuf<u64>,
+  #[cfg(feature = "jit")]
+  arena_comb64: AlignedBuf<u64>,
+  #[cfg(feature = "jit")]
+  arena_attached_bits: Vec<Py<Bits>>,
+  #[cfg(feature = "jit")]
+  sig_arena: Vec<ArenaSlot>,
+  #[cfg(feature = "jit")]
+  arena_jit_storage: ArenaJitStorage,
+  #[cfg(feature = "jit")]
+  compiled_batch_fn: Option<NativeArenaBatchFn>,
+
+  // Sound Epoch-Tracked Dirty-Inport Gating state.
+  last_sim_epoch: AtomicU64,
+  comb_clean: AtomicBool,
+
   // Pure-RTL fast paths (single-tick and batched `sim_tick_n`).
   #[cfg(feature = "jit")]
   fast_tick_native: Option<FastTickPlan>,
   #[cfg(feature = "jit")]
   fast_batch_native: Option<FastBatchPlan>,
+  #[cfg(feature = "jit")]
+  fast_arena_plan: Option<FastArenaPlan>,
+}
+
+#[cfg(feature = "jit")]
+impl Drop for RustSimEngine {
+  fn drop(&mut self) {
+    if !self.arena_attached_bits.is_empty() {
+      Python::attach(|py| {
+        for b in self.arena_attached_bits.drain(..) {
+          b.bind(py).borrow_mut().detach_arena();
+        }
+      });
+    }
+  }
 }
 
 // SAFETY: `SignalPtrs` pointers belong exclusively to `_signal_objs`
@@ -331,10 +447,33 @@ impl RustSimEngine {
         let ptrs = self.signal_ptrs.as_ptr();
         let meta = self.signal_meta.as_ptr();
         for &f in fns {
-          // SAFETY: `f` is a finalized Cranelift kernel owned by
-          // `self.jit_storage`, and `ptrs`/`meta` point to live `Bits`
-          // kept alive by `self._signal_objs` under the GIL.
           let rc = unsafe { f(ptrs, meta) };
+          if rc != 0 {
+            let msg = if err_msg.is_empty() {
+              "Combinational loop detected at runtime after 100 iters!"
+            } else {
+              err_msg.as_str()
+            };
+            let exc = self.cyclic_error_cls.bind(py).call1((msg,))?;
+            return Err(PyErr::from_value(exc));
+          }
+        }
+      }
+
+      #[cfg(feature = "jit")]
+      SimStep::NativeArenaFns { fns, err_msg } => {
+        let f32_i = self.arena_ff32_v.as_mut_ptr();
+        let f32_o = self.arena_ff32_nx.as_mut_ptr();
+        let c32 = self.arena_comb32.as_mut_ptr();
+        let f64_i = self.arena_ff64_v.as_mut_ptr();
+        let f64_o = self.arena_ff64_nx.as_mut_ptr();
+        let c64 = self.arena_comb64.as_mut_ptr();
+        let ptrs = self.signal_ptrs.as_ptr();
+        let meta = self.signal_meta.as_ptr();
+        for &f in fns {
+          let rc = unsafe {
+            f(f32_i, f32_o, c32, f64_i, f64_o, c64, ptrs, meta)
+          };
           if rc != 0 {
             let msg = if err_msg.is_empty() {
               "Combinational loop detected at runtime after 100 iters!"
@@ -468,9 +607,33 @@ impl RustSimEngine {
       #[cfg(feature = "jit")]
       jit_storage: JitStorage::new(),
       #[cfg(feature = "jit")]
+      arena_ff32_v: AlignedBuf::empty(),
+      #[cfg(feature = "jit")]
+      arena_ff32_nx: AlignedBuf::empty(),
+      #[cfg(feature = "jit")]
+      arena_comb32: AlignedBuf::empty(),
+      #[cfg(feature = "jit")]
+      arena_ff64_v: AlignedBuf::empty(),
+      #[cfg(feature = "jit")]
+      arena_ff64_nx: AlignedBuf::empty(),
+      #[cfg(feature = "jit")]
+      arena_comb64: AlignedBuf::empty(),
+      #[cfg(feature = "jit")]
+      arena_attached_bits: Vec::new(),
+      #[cfg(feature = "jit")]
+      sig_arena: Vec::new(),
+      #[cfg(feature = "jit")]
+      arena_jit_storage: ArenaJitStorage::new(),
+      #[cfg(feature = "jit")]
+      compiled_batch_fn: None,
+      last_sim_epoch: AtomicU64::new(0),
+      comb_clean: AtomicBool::new(false),
+      #[cfg(feature = "jit")]
       fast_tick_native: None,
       #[cfg(feature = "jit")]
       fast_batch_native: None,
+      #[cfg(feature = "jit")]
+      fast_arena_plan: None,
     }
   }
 
@@ -525,6 +688,244 @@ impl RustSimEngine {
       step_ids.push(idx);
     }
     Ok(step_ids)
+  }
+
+  // Allocates 64B-aligned Split-Width SoA Arenas, attaches all <=64-bit
+  // live `Bits` signals (zero-copy dual view), and populates `signal_ptrs`,
+  // `signal_meta`, and `sig_arena` for `compile_arena_steps`.
+  #[cfg(feature = "jit")]
+  fn set_arena_layout(
+    &mut self,
+    py: Python<'_>,
+    ff32_objs: &Bound<'_, PyList>,
+    comb32_objs: &Bound<'_, PyList>,
+    ff64_objs: &Bound<'_, PyList>,
+    comb64_objs: &Bound<'_, PyList>,
+    signals: &Bound<'_, PyList>,
+  ) -> PyResult<()> {
+    // Detach any previously attached bits before reallocating arenas.
+    for b in self.arena_attached_bits.drain(..) {
+      b.bind(py).borrow_mut().detach_arena();
+    }
+
+    let n_ff32 = ff32_objs.len();
+    let n_comb32 = comb32_objs.len();
+    let n_ff64 = ff64_objs.len();
+    let n_comb64 = comb64_objs.len();
+
+    self.arena_ff32_v = AlignedBuf::new_zeroed(n_ff32);
+    self.arena_ff32_nx = AlignedBuf::new_zeroed(n_ff32);
+    self.arena_comb32 = AlignedBuf::new_zeroed(n_comb32);
+    self.arena_ff64_v = AlignedBuf::new_zeroed(n_ff64);
+    self.arena_ff64_nx = AlignedBuf::new_zeroed(n_ff64);
+    self.arena_comb64 = AlignedBuf::new_zeroed(n_comb64);
+
+    let mut ptr_to_loc: HashMap<usize, ArenaSlot> = HashMap::new();
+
+    for (i, item) in ff32_objs.iter().enumerate() {
+      if item.is_none() {
+        continue; // 64B cache-line alignment padding slot
+      }
+      let b = item.cast::<Bits>()?;
+      let vp = unsafe { self.arena_ff32_v.as_mut_ptr().add(i) };
+      let np = unsafe { self.arena_ff32_nx.as_mut_ptr().add(i) };
+      b.borrow_mut().attach_arena32(vp, np);
+      ptr_to_loc.insert(
+        b.as_ptr() as usize,
+        ArenaSlot {
+          region: ArenaRegion::Ff32,
+          idx: i as u32,
+        },
+      );
+      self.arena_attached_bits.push(b.clone().unbind());
+    }
+
+    for (i, item) in comb32_objs.iter().enumerate() {
+      if item.is_none() {
+        continue;
+      }
+      let b = item.cast::<Bits>()?;
+      let vp = unsafe { self.arena_comb32.as_mut_ptr().add(i) };
+      b.borrow_mut().attach_arena32(vp, vp);
+      ptr_to_loc.insert(
+        b.as_ptr() as usize,
+        ArenaSlot {
+          region: ArenaRegion::Comb32,
+          idx: i as u32,
+        },
+      );
+      self.arena_attached_bits.push(b.clone().unbind());
+    }
+
+    for (i, item) in ff64_objs.iter().enumerate() {
+      if item.is_none() {
+        continue;
+      }
+      let b = item.cast::<Bits>()?;
+      let vp = unsafe { self.arena_ff64_v.as_mut_ptr().add(i) };
+      let np = unsafe { self.arena_ff64_nx.as_mut_ptr().add(i) };
+      b.borrow_mut().attach_arena64(vp, np);
+      ptr_to_loc.insert(
+        b.as_ptr() as usize,
+        ArenaSlot {
+          region: ArenaRegion::Ff64,
+          idx: i as u32,
+        },
+      );
+      self.arena_attached_bits.push(b.clone().unbind());
+    }
+
+    for (i, item) in comb64_objs.iter().enumerate() {
+      if item.is_none() {
+        continue;
+      }
+      let b = item.cast::<Bits>()?;
+      let vp = unsafe { self.arena_comb64.as_mut_ptr().add(i) };
+      b.borrow_mut().attach_arena64(vp, vp);
+      ptr_to_loc.insert(
+        b.as_ptr() as usize,
+        ArenaSlot {
+          region: ArenaRegion::Comb64,
+          idx: i as u32,
+        },
+      );
+      self.arena_attached_bits.push(b.clone().unbind());
+    }
+
+    // Populate signal table (`signal_ptrs`, `signal_meta`, `sig_arena`)
+    // AFTER attaching arenas so `raw_storage_ptrs()` reflects arena addresses.
+    self._signal_objs.clear();
+    self.signal_ptrs.clear();
+    self.signal_meta.clear();
+    self.sig_arena.clear();
+    self._signal_objs.reserve(signals.len());
+    self.signal_ptrs.reserve(signals.len());
+    self.signal_meta.reserve(signals.len());
+    self.sig_arena.reserve(signals.len());
+
+    for (slot_i, item) in signals.iter().enumerate() {
+      let b = item.cast::<Bits>()?;
+      let (val, next, nbits, nwords) = b.borrow_mut().raw_storage_ptrs();
+      let loc = ptr_to_loc
+        .get(&(b.as_ptr() as usize))
+        .copied()
+        .unwrap_or(ArenaSlot {
+          region: ArenaRegion::Wide,
+          idx: slot_i as u32,
+        });
+      self._signal_objs.push(b.clone().unbind());
+      self.signal_ptrs.push(SignalPtrs { val, next });
+      self.signal_meta.push(SignalMeta { nbits, nwords });
+      self.sig_arena.push(loc);
+    }
+
+    Ok(())
+  }
+
+  // Compiles arena-backed IR segments (including SIMD RolledLoops) and an
+  // optional fused ping-pong `sim_tick_n(N)` kernel in ONE Cranelift module.
+  #[cfg(feature = "jit")]
+  #[pyo3(signature = (segments, tables, table_is_u32, err_msgs, batch_spec=None))]
+  fn compile_arena_steps(
+    &mut self,
+    segments: &Bound<'_, PyList>,
+    tables: &Bound<'_, PyList>,
+    table_is_u32: Vec<bool>,
+    err_msgs: Vec<String>,
+    batch_spec: Option<&Bound<'_, PyTuple>>,
+  ) -> PyResult<Vec<usize>> {
+    if segments.len() != err_msgs.len() {
+      return Err(PyValueError::new_err(
+        "segments and err_msgs length mismatch",
+      ));
+    }
+
+    let parsed_batch_spec = if let Some(bt) = batch_spec {
+      let ff_obj = bt.get_item(0)?;
+      let comb_obj = bt.get_item(1)?;
+      let post_obj = bt.get_item(2)?;
+      let pp: bool = bt.get_item(3)?.extract()?;
+      let n32: u32 = bt.get_item(4)?.extract()?;
+      let n64: u32 = bt.get_item(5)?.extract()?;
+      let wslots: Vec<u32> = bt.get_item(6)?.extract()?;
+      Some((
+        ff_obj.cast_into::<PyList>()?,
+        comb_obj.cast_into::<PyList>()?,
+        post_obj.cast_into::<PyList>()?,
+        pp,
+        n32,
+        n64,
+        wslots,
+      ))
+    } else {
+      None
+    };
+
+    let bspec_ref = parsed_batch_spec.as_ref().map(
+      |(ff_l, comb_l, post_l, pp, n32, n64, ws)| {
+        (ff_l, comb_l, post_l, *pp, *n32, *n64, ws.clone())
+      },
+    );
+
+    let bundle = compile_arena_bundle(
+      &mut self.arena_jit_storage,
+      segments,
+      tables,
+      &table_is_u32,
+      &self.signal_meta,
+      &self.sig_arena,
+      bspec_ref,
+    )?;
+
+    self.compiled_batch_fn = bundle.batch_fn;
+
+    let mut step_ids = Vec::with_capacity(bundle.seg_fns.len());
+    for (fns, err_msg) in bundle.seg_fns.into_iter().zip(err_msgs) {
+      let idx = self.all_steps.len();
+      self.all_steps.push(SimStep::NativeArenaFns { fns, err_msg });
+      step_ids.push(idx);
+    }
+    Ok(step_ids)
+  }
+
+  #[cfg(feature = "jit")]
+  #[pyo3(signature = (init_up_step, tick_ff_up_step, inport_step=None, err_msg="".to_string()))]
+  fn set_fast_arena_plan(
+    &mut self,
+    init_up_step: usize,
+    tick_ff_up_step: usize,
+    inport_step: Option<usize>,
+    err_msg: String,
+  ) -> PyResult<()> {
+    let init_up = match self.all_steps.get(init_up_step) {
+      Some(SimStep::NativeArenaFns { fns, .. }) => fns.clone(),
+      _ => {
+        return Err(PyValueError::new_err(
+          "init_up_step must be NativeArenaFns",
+        ))
+      }
+    };
+    let tick_ff_up = match self.all_steps.get(tick_ff_up_step) {
+      Some(SimStep::NativeArenaFns { fns, .. }) => fns.clone(),
+      _ => {
+        return Err(PyValueError::new_err(
+          "tick_ff_up_step must be NativeArenaFns",
+        ))
+      }
+    };
+    self.fast_arena_plan = Some(FastArenaPlan {
+      init_up,
+      tick_ff_up,
+      batch_fn: self.compiled_batch_fn,
+      inport_idx: inport_step,
+      err_msg,
+    });
+    Ok(())
+  }
+
+  #[cfg(feature = "jit")]
+  fn jit_code_bytes(&self) -> usize {
+    self.jit_storage.total_code_bytes + self.arena_jit_storage.total_code_bytes
   }
 
   //----------------------------------------------------------------------
@@ -814,6 +1215,66 @@ impl RustSimEngine {
 
   fn run_tick(&self, py: Python<'_>) -> PyResult<()> {
     #[cfg(feature = "jit")]
+    if let Some(plan) = &self.fast_arena_plan {
+      let f32_i = self.arena_ff32_v.as_mut_ptr();
+      let f32_o = self.arena_ff32_nx.as_mut_ptr();
+      let c32 = self.arena_comb32.as_mut_ptr();
+      let f64_i = self.arena_ff64_v.as_mut_ptr();
+      let f64_o = self.arena_ff64_nx.as_mut_ptr();
+      let c64 = self.arena_comb64.as_mut_ptr();
+      let ptrs = self.signal_ptrs.as_ptr();
+      let meta = self.signal_meta.as_ptr();
+
+      let cur_ep = py_write_epoch();
+      let dirty = !self.comb_clean.load(Ordering::Relaxed)
+        || cur_ep != self.last_sim_epoch.load(Ordering::Relaxed);
+      if dirty {
+        for &f in &plan.init_up {
+          if unsafe {
+            f(f32_i, f32_o, c32, f64_i, f64_o, c64, ptrs, meta)
+          } != 0
+          {
+            let msg = if plan.err_msg.is_empty() {
+              "Combinational loop detected at runtime after 100 iters!"
+            } else {
+              plan.err_msg.as_str()
+            };
+            let exc = self.cyclic_error_cls.bind(py).call1((msg,))?;
+            return Err(PyErr::from_value(exc));
+          }
+        }
+      }
+
+      // Invalidate `comb_clean` before committing FF updates so an exception
+      // during post-edge combinational evaluation cannot leave it stale.
+      self.comb_clean.store(false, Ordering::Relaxed);
+      for &f in &plan.tick_ff_up {
+        if unsafe {
+          f(f32_i, f32_o, c32, f64_i, f64_o, c64, ptrs, meta)
+        } != 0
+        {
+          let msg = if plan.err_msg.is_empty() {
+            "Combinational loop detected at runtime after 100 iters!"
+          } else {
+            plan.err_msg.as_str()
+          };
+          let exc = self.cyclic_error_cls.bind(py).call1((msg,))?;
+          return Err(PyErr::from_value(exc));
+        }
+      }
+
+      if let Some(ip_idx) = plan.inport_idx {
+        self.exec_step(py, &self.all_steps[ip_idx])?;
+      }
+      self.comb_clean.store(true, Ordering::Relaxed);
+      self
+        .last_sim_epoch
+        .store(py_write_epoch(), Ordering::Relaxed);
+      let prev = self.simulated_cycles.load(Ordering::Relaxed);
+      self.simulated_cycles.store(prev + 1, Ordering::Relaxed);
+      return Ok(());
+    }
+    #[cfg(feature = "jit")]
     if let Some(plan) = &self.fast_tick_native {
       let ptrs = self.signal_ptrs.as_ptr();
       let meta = self.signal_meta.as_ptr();
@@ -843,6 +1304,88 @@ impl RustSimEngine {
 
   fn run_tick_n(&self, py: Python<'_>, n: usize) -> PyResult<()> {
     if n == 0 {
+      return Ok(());
+    }
+    #[cfg(feature = "jit")]
+    if let Some(plan) = &self.fast_arena_plan {
+      if let Some(ip_idx) = plan.inport_idx {
+        self.exec_step(py, &self.all_steps[ip_idx])?;
+      }
+      let f32_i = self.arena_ff32_v.as_mut_ptr();
+      let f32_o = self.arena_ff32_nx.as_mut_ptr();
+      let c32 = self.arena_comb32.as_mut_ptr();
+      let f64_i = self.arena_ff64_v.as_mut_ptr();
+      let f64_o = self.arena_ff64_nx.as_mut_ptr();
+      let c64 = self.arena_comb64.as_mut_ptr();
+      let ptrs = self.signal_ptrs.as_ptr();
+      let meta = self.signal_meta.as_ptr();
+
+      let cur_ep = py_write_epoch();
+      let dirty = !self.comb_clean.load(Ordering::Relaxed)
+        || cur_ep != self.last_sim_epoch.load(Ordering::Relaxed);
+      if dirty {
+        for &f in &plan.init_up {
+          if unsafe {
+            f(f32_i, f32_o, c32, f64_i, f64_o, c64, ptrs, meta)
+          } != 0
+          {
+            let msg = if plan.err_msg.is_empty() {
+              "Combinational loop detected at runtime after 100 iters!"
+            } else {
+              plan.err_msg.as_str()
+            };
+            let exc = self.cyclic_error_cls.bind(py).call1((msg,))?;
+            return Err(PyErr::from_value(exc));
+          }
+        }
+      }
+
+      if let Some(batch_fn) = plan.batch_fn {
+        // Invalidate `comb_clean` before committing FF updates so a mid-batch
+        // combinational loop exception cannot leave `comb_clean` stale.
+        self.comb_clean.store(false, Ordering::Relaxed);
+        let rc = unsafe {
+          batch_fn(
+            n as u64, f32_i, f32_o, c32, f64_i, f64_o, c64, ptrs, meta,
+          )
+        };
+        if rc != 0 {
+          let msg = if plan.err_msg.is_empty() {
+            "Combinational loop detected at runtime after 100 iters!"
+          } else {
+            plan.err_msg.as_str()
+          };
+          let exc = self.cyclic_error_cls.bind(py).call1((msg,))?;
+          return Err(PyErr::from_value(exc));
+        }
+      } else {
+        for _ in 0..n {
+          // Invalidate `comb_clean` before committing FF updates so an exception
+      // during post-edge combinational evaluation cannot leave it stale.
+      self.comb_clean.store(false, Ordering::Relaxed);
+      for &f in &plan.tick_ff_up {
+            if unsafe {
+              f(f32_i, f32_o, c32, f64_i, f64_o, c64, ptrs, meta)
+            } != 0
+            {
+              let msg = if plan.err_msg.is_empty() {
+                "Combinational loop detected at runtime after 100 iters!"
+              } else {
+                plan.err_msg.as_str()
+              };
+              let exc = self.cyclic_error_cls.bind(py).call1((msg,))?;
+              return Err(PyErr::from_value(exc));
+            }
+          }
+        }
+      }
+
+      self.comb_clean.store(true, Ordering::Relaxed);
+      self
+        .last_sim_epoch
+        .store(py_write_epoch(), Ordering::Relaxed);
+      let prev = self.simulated_cycles.load(Ordering::Relaxed);
+      self.simulated_cycles.store(prev + n as u64, Ordering::Relaxed);
       return Ok(());
     }
     #[cfg(feature = "jit")]
@@ -923,14 +1466,25 @@ impl RustSimEngine {
   }
 
   fn run_eval_comb(&self, py: Python<'_>) -> PyResult<()> {
-    self.exec_step_list(py, &self.eval_comb_steps)
+    self.exec_step_list(py, &self.eval_comb_steps)?;
+    self.comb_clean.store(true, Ordering::Relaxed);
+    self
+      .last_sim_epoch
+      .store(py_write_epoch(), Ordering::Relaxed);
+    Ok(())
   }
 
   fn run_update(&self, py: Python<'_>) -> PyResult<()> {
-    self.exec_step_list(py, &self.update_steps)
+    self.exec_step_list(py, &self.update_steps)?;
+    self.comb_clean.store(true, Ordering::Relaxed);
+    self
+      .last_sim_epoch
+      .store(py_write_epoch(), Ordering::Relaxed);
+    Ok(())
   }
 
   fn run_ff(&self, py: Python<'_>) -> PyResult<()> {
+    self.comb_clean.store(false, Ordering::Relaxed);
     self.exec_step_list(py, &self.ff_steps)
   }
 

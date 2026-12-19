@@ -23,6 +23,8 @@
 mod bits;
 #[cfg(feature = "jit")]
 mod jit;
+#[cfg(feature = "jit")]
+mod jit_arena;
 mod scheduler;
 mod sim_engine;
 

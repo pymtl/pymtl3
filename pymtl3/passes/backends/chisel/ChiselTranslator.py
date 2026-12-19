@@ -5,6 +5,9 @@ ChiselTranslator.py
 Translates a PyMTL3 RTL component hierarchy (using PyMTL3's type-checked
 Structural RTLIR L4 and Behavioral RTLIR L5) into idiomatic, standard
 Chisel (Scala) source code compatible with Chisel 6/7 + CIRCT firtool.
+
+Author : Moyang Wang
+  Date : Dec 15, 2026
 """
 from collections import defaultdict
 import math
@@ -566,11 +569,13 @@ class _BehavioralToChisel(bir.BehavioralRTLIRNodeVisitor):
 
   def _emit_static_int_expr(self, node) -> str:
     if isinstance(node, bir.Number):
-      return str(int(node.value))
+      v = int(node.value)
+      return f"{v}L" if abs(v) > 0x7fffffff else str(v)
     if isinstance(node, bir.LoopVar):
       return _esc(node.name)
     if isinstance(node, bir.FreeVar) and isinstance(node.obj, int):
-      return str(int(node.obj))
+      v = int(node.obj)
+      return f"{v}L" if abs(v) > 0x7fffffff else str(v)
     if isinstance(node, bir.UnaryOp):
       opd = self._emit_static_int_expr(node.operand)
       if isinstance(node.op, bir.USub):

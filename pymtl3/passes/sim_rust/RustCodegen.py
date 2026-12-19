@@ -15,8 +15,8 @@ arbitrary Python objects, unsupported wide arithmetic) raises
 `UnsupportedRTL` and seamlessly stays a `PyCallable` step sharing the
 exact same live `Bits` memory with zero marshaling.
 
-Author : Yanghui Ou
-  Date : Dec 11, 2026
+Author : Yanghui Ou, Moyang Wang
+  Date : Dec 11, 2026; Dec 15, 2026
 """
 import ast
 import builtins
@@ -105,13 +105,15 @@ class _Expr:
 
 class RustJitBuilder:
 
-  def __init__( s, top, sig_map ):
-    s.top     = top
-    s.sig_map = sig_map
+  def __init__( s, top, sig_map, const_sig_vals=None ):
+    s.top            = top
+    s.sig_map        = sig_map
+    s.const_sig_vals = const_sig_vals or {}
 
     s.signal_list   = []
     s._sig_to_slot  = {}
     s.tables        = []
+    s.table_is_u32  = []
     s._table_cache  = {}
 
     s._live_ids = set()
@@ -146,11 +148,27 @@ class RustJitBuilder:
     return slot
 
   def intern_table( s, slot_list ):
-    key = tuple( slot_list )
+    has_u32 = any( s.signal_list[sl].nbits <= 32 for sl in slot_list )
+    has_u64 = any( 32 < s.signal_list[sl].nbits <= 64 for sl in slot_list )
+    if has_u32 and has_u64:
+      raise UnsupportedRTL( "Heterogeneous <=32b and 33..64b dynamic signal array" )
+    key = ( "arr", tuple( slot_list ) )
     tid = s._table_cache.get( key )
     if tid is None:
       tid = len( s.tables )
       s.tables.append( list( slot_list ) )
+      is_u32 = all( s.signal_list[sl].nbits <= 32 for sl in slot_list )
+      s.table_is_u32.append( is_u32 )
+      s._table_cache[key] = tid
+    return tid
+
+  def intern_u32_table( s, u32_list ):
+    key = ( "u32", tuple( u32_list ) )
+    tid = s._table_cache.get( key )
+    if tid is None:
+      tid = len( s.tables )
+      s.tables.append( list( u32_list ) )
+      s.table_is_u32.append( True )
       s._table_cache[key] = tid
     return tid
 
@@ -608,6 +626,22 @@ class _BlockCompiler:
       nb = base_list[0].nbits
       if not all( x.nbits == nb for x in base_list ):
         raise UnsupportedRTL( "heterogeneous Bits array" )
+      n_elems = len( base_list )
+      if nb <= 64 and 1 <= n_elems <= 4:
+        # Lower small constant-size Bits array writes (e.g., 2-entry Queue RF)
+        # to inline branchless `ite` selects so they roll into SIMD loops!
+        idx_vid = s.builder.new_var_id()
+        pre.append( ( "vs", idx_vid, idx_expr.ir ) )
+        rhs = s._compile_expr( value_node, pre, expected_nbits=nb )
+        if not rhs.is_scalar():
+          raise UnsupportedRTL( "non-scalar store to <=64b array" )
+        val_vid = s.builder.new_var_id()
+        pre.append( ( "vs", val_vid, rhs.ir ) )
+        for k, dst_b in enumerate( base_list ):
+          sl = s.builder.intern_signal( dst_b )
+          cond = ( "bin", "eq", ( "v", idx_vid ), ( "c", k ), 1 )
+          pre.append( ( "ss", sl, non_blocking, nb, ( "ite", cond, ( "v", val_vid ), ( "s", sl ) ) ) )
+        return pre
       tid = s.builder.intern_table(
         [ s.builder.intern_signal( x ) for x in base_list ]
       )
@@ -637,11 +671,42 @@ class _BlockCompiler:
       nfields    = len( all_leaves[0] )
       if not all( len( lf ) == nfields for lf in all_leaves ):
         raise UnsupportedRTL( "heterogeneous BitStruct array" )
+      n_elems = len( base_list )
       idx_vid = s.builder.new_var_id()
       pre.append( ( "vs", idx_vid, idx_expr.ir ) )
       rhs = s._compile_expr(
         value_node, pre, expected_nbits=base_list[0].nbits
       )
+
+      if ( 1 <= n_elems <= 4
+           and all( lf.nbits <= 64 for row in all_leaves for lf in row )
+           and rhs.struct_leaves is not None and len( rhs.struct_leaves ) == nfields ):
+        # Lower small constant-size BitStruct array writes (e.g., 2-entry Queue RF)
+        # to inline branchless `ite` selects per field so they roll into SIMD loops!
+        rhs_vids = []
+        ok_scalar = True
+        for fidx in range( nfields ):
+          lf = rhs.struct_leaves[fidx]
+          if lf[0] == "sig":
+            rv_ir = ( "s", lf[1] )
+          elif lf[0] == "expr":
+            rv_ir = lf[1]
+          else:
+            ok_scalar = False
+            break
+          vid = s.builder.new_var_id()
+          pre.append( ( "vs", vid, rv_ir ) )
+          rhs_vids.append( vid )
+        if ok_scalar:
+          for k, row in enumerate( all_leaves ):
+            cond = ( "bin", "eq", ( "v", idx_vid ), ( "c", k ), 1 )
+            for fidx, dst_b in enumerate( row ):
+              sl = s.builder.intern_signal( dst_b )
+              pre.append( (
+                "ss", sl, non_blocking, dst_b.nbits,
+                ( "ite", cond, ( "v", rhs_vids[fidx] ), ( "s", sl ) )
+              ) )
+          return pre
 
       if rhs.struct_leaves is not None and len( rhs.struct_leaves ) == nfields:
         for fidx in range( nfields ):
@@ -1036,6 +1101,38 @@ class _BlockCompiler:
       nb = base_list[0].nbits
       if not all( x.nbits == nb for x in base_list ):
         raise UnsupportedRTL( "heterogeneous Bits array read" )
+      n_elems = len( base_list )
+      if nb <= 64 and 1 <= n_elems <= 4:
+        # Lower small constant-size mux reads (e.g., Mux(Bits32, 2..4)) to a
+        # branchless `ite` select tree instead of an indirect dynamic table.
+        # This avoids `has_dynamic_array` so all Mux blocks roll into SIMD loops.
+        slots = [ ( "s", s.builder.intern_signal( x ) ) for x in base_list ]
+        if n_elems == 1:
+          return _Expr( slots[0], nb )
+        idx_ir = idx_expr.ir
+        if n_elems > 2 and idx_ir[0] not in ( "s", "v", "c" ):
+          idx_vid = s.builder.new_var_id()
+          pre.append( ( "vs", idx_vid, idx_ir ) )
+          idx_ir = ( "v", idx_vid )
+        if n_elems == 2:
+          return _Expr( ( "ite", idx_ir, slots[1], slots[0] ), nb )
+        if n_elems == 3:
+          c0 = ( "bin", "eq", idx_ir, ( "c", 0 ), 1 )
+          c1 = ( "bin", "eq", idx_ir, ( "c", 1 ), 1 )
+          return _Expr(
+            ( "ite", c0, slots[0], ( "ite", c1, slots[1], slots[2] ) ), nb
+          )
+        b0 = ( "bin", "and", idx_ir, ( "c", 1 ), 1 )
+        b1 = ( "bin", "and", idx_ir, ( "c", 2 ), 2 )
+        lo_pair = ( "ite", b0, slots[1], slots[0] )
+        hi_pair = ( "ite", b0, slots[3], slots[2] )
+        return _Expr( ( "ite", b1, hi_pair, lo_pair ), nb )
+      # Constant-driven ROM array folding (e.g. 128-word instruction ROM shared across cores!)
+      if ( nb <= 32 and s.builder.const_sig_vals
+           and all( id( x ) in s.builder.const_sig_vals for x in base_list ) ):
+        rom_vals = [ s.builder.const_sig_vals[ id( x ) ] for x in base_list ]
+        tid = s.builder.intern_u32_table( rom_vals )
+        return _Expr( ( "rom", tid, n_elems, idx_expr.ir ), nb )
       tid = s.builder.intern_table(
         [ s.builder.intern_signal( x ) for x in base_list ]
       )
@@ -1048,17 +1145,39 @@ class _BlockCompiler:
       nfields    = len( all_leaves[0] )
       if not all( len( lf ) == nfields for lf in all_leaves ):
         raise UnsupportedRTL( "heterogeneous BitStruct array read" )
+      n_elems = len( base_list )
       idx_vid = s.builder.new_var_id()
       pre.append( ( "vs", idx_vid, idx_expr.ir ) )
+      idx_v = ( "v", idx_vid )
       s_leaves = []
       for fidx in range( nfields ):
         col = [ lf[fidx] for lf in all_leaves ]
         nb  = col[0].nbits
-        tid = s.builder.intern_table(
-          [ s.builder.intern_signal( x ) for x in col ]
-        )
-        tag = "arr" if nb <= 64 else "warr"
-        s_leaves.append( ( tag, tid, len( col ), idx_vid, nb ) )
+        if nb <= 64 and 1 <= n_elems <= 4:
+          # Lower small constant-size BitStruct muxes (e.g., Mux(MemReqMsg, 2),
+          # 2-entry Queue RegisterFile) to branchless `ite` trees per field so
+          # they avoid `has_dynamic_array` and roll into SIMD loops!
+          slots = [ ( "s", s.builder.intern_signal( x ) ) for x in col ]
+          if n_elems == 1:
+            ex = slots[0]
+          elif n_elems == 2:
+            ex = ( "ite", idx_v, slots[1], slots[0] )
+          elif n_elems == 3:
+            c0 = ( "bin", "eq", idx_v, ( "c", 0 ), 1 )
+            c1 = ( "bin", "eq", idx_v, ( "c", 1 ), 1 )
+            ex = ( "ite", c0, slots[0], ( "ite", c1, slots[1], slots[2] ) )
+          else:
+            b0 = ( "bin", "and", idx_v, ( "c", 1 ), 1 )
+            b1 = ( "bin", "and", idx_v, ( "c", 2 ), 2 )
+            ex = ( "ite", b1, ( "ite", b0, slots[3], slots[2] ),
+                              ( "ite", b0, slots[1], slots[0] ) )
+          s_leaves.append( ( "expr", ex, nb ) )
+        else:
+          tid = s.builder.intern_table(
+            [ s.builder.intern_signal( x ) for x in col ]
+          )
+          tag = "arr" if nb <= 64 else "warr"
+          s_leaves.append( ( tag, tid, len( col ), idx_vid, nb ) )
       return _Expr( nbits=base_list[0].nbits, struct_leaves=s_leaves )
 
     raise UnsupportedRTL( "unsupported dynamic array read element type" )
