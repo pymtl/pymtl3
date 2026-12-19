@@ -10,10 +10,11 @@ recording structured net specs for `RustSimEngine`'s native `NetCopy`.
 `RustSchedulePass` runs Kosaraju SCC, condensation-DAG topological sort,
 and intra-SCC BFS heuristic ordering in Rust via `pymtl3._rust`.
 
-Author : Yanghui Ou
-  Date : Dec 11, 2026
+Author : Yanghui Ou, Moyang Wang
+  Date : Dec 11, 2026; Dec 15, 2026
 """
 import os
+import re
 
 from pymtl3 import _rust
 from pymtl3.datatypes import Bits, is_bitstruct_class
@@ -37,6 +38,97 @@ class _NetBlkPlaceholder:
     s.__name__ = name
     s.writer   = writer
     s.readers  = readers
+
+_IDX_STRIP_RE  = re.compile( r'\[\d+\]' )
+_LAMBDA_IDX_RE = re.compile( r'_\d+(?=_)' )
+
+
+def _template_kahn_order( scc_groups, edges, nodes, top, net_specs ):
+  """Reorder condensation SCC DAG vertices via Template-Grouped Kahn's
+  algorithm: flush ready wire-net nodes first so all homogeneous instances
+  across replicated submodules/cores become ready simultaneously, then emit
+  the largest ready `(code_key, role_path)` bucket consecutively in natural
+  instance order. 100% topologically sound (only emits indeg==0 nodes)."""
+  n_sccs = len( scc_groups )
+  if n_sccs <= 1:
+    return scc_groups
+
+  node_to_scc = {}
+  for cid, grp in enumerate( scc_groups ):
+    for nid in grp:
+      node_to_scc[nid] = cid
+
+  adj = [ set() for _ in range( n_sccs ) ]
+  indeg = [ 0 ] * n_sccs
+  for u, v in edges:
+    cu = node_to_scc[u]
+    cv = node_to_scc[v]
+    if cu != cv and cv not in adj[cu]:
+      adj[cu].add( cv )
+      indeg[cv] += 1
+
+  role_of = []
+  nat_of  = []
+  for cid, grp in enumerate( scc_groups ):
+    if len( grp ) > 1:
+      role_of.append( ( 0, "scc", "" ) )
+      nat_of.append( ( cid, ) )
+    else:
+      blk = nodes[grp[0]]
+      if blk in net_specs:
+        role_of.append( ( 0, "net", "" ) )
+        nat_of.append( _natural_key( getattr( blk, "__name__", "" ) ) )
+      else:
+        try:
+          host = repr( top.get_update_block_host_component( blk ) )
+        except Exception:
+          host = ""
+        bname = getattr( blk, "__name__", "" )
+        if bname.startswith( "_lambda__" ):
+          ck = f"_lambda__:{_LAMBDA_IDX_RE.sub( '_*', bname )}"
+          rpath = _IDX_STRIP_RE.sub( "[*]", host )
+          role_of.append( ( 1, ck, rpath ) )
+          nat_of.append( ( _natural_key( host ), _natural_key( bname ) ) )
+        else:
+          code_obj = getattr( blk, "__code__", None )
+          ck = (
+            f"{code_obj.co_filename}:{code_obj.co_firstlineno}:{bname}"
+            if code_obj is not None else bname
+          )
+          rpath = _IDX_STRIP_RE.sub( "[*]", host )
+          role_of.append( ( 1, ck, rpath ) )
+          nat_of.append( ( _natural_key( host ), _natural_key( bname ) ) )
+
+  buckets = {}
+  for cid in range( n_sccs ):
+    if indeg[cid] == 0:
+      r = role_of[cid]
+      buckets.setdefault( r, [] ).append( cid )
+
+  ordered = []
+  net_key = ( 0, "net", "" )
+  scc_key = ( 0, "scc", "" )
+  while buckets:
+    if net_key in buckets:
+      chosen = net_key
+    elif scc_key in buckets:
+      chosen = scc_key
+    else:
+      # Pick the largest ready homogeneous template bucket (tie-break deterministically)
+      chosen = max( buckets.keys(), key=lambda r: ( len( buckets[r] ), -buckets[r][0] ) )
+    cids = buckets.pop( chosen )
+    cids.sort( key=lambda c: nat_of[c] )
+    for cid in cids:
+      ordered.append( scc_groups[cid] )
+      for nxt in adj[cid]:
+        indeg[nxt] -= 1
+        if indeg[nxt] == 0:
+          rn = role_of[nxt]
+          buckets.setdefault( rn, [] ).append( nxt )
+
+  assert len( ordered ) == n_sccs, "Condensation DAG cycle detected"
+  return ordered
+
 
 #-------------------------------------------------------------------------
 # RustGenDAGPass
@@ -94,6 +186,12 @@ class RustGenDAGPass( GenDAGPass ):
 # RustSchedulePass
 #-------------------------------------------------------------------------
 
+_NAT_RE = re.compile( r"(\d+)" )
+
+def _natural_key( text ):
+  parts = _NAT_RE.split( text )
+  return tuple( int( p ) if p.isdigit() else p for p in parts )
+
 class RustSchedulePass( BasePass ):
 
   def __call__( s, top ):
@@ -113,14 +211,19 @@ class RustSchedulePass( BasePass ):
 
     def _blk_sort_key( blk ):
       if blk in net_specs:
-        return ( 1, "", blk.__name__ )
+        return ( 1, "", (), blk.__name__ )
       try:
         host = repr( top.get_update_block_host_component( blk ) )
       except Exception:
         host = ""
-      return ( 0, host, blk.__name__ )
+      code_obj = getattr( blk, "__code__", None )
+      code_key = (
+        f"{code_obj.co_filename}:{code_obj.co_firstlineno}:{blk.__name__}"
+        if code_obj is not None else blk.__name__
+      )
+      return ( 0, code_key, _natural_key( host ), blk.__name__ )
 
-    # Deterministic node ordering + host-qualified names for Rust Kosaraju
+    # Deterministic natural-order template-grouped nodes for Rust Kosaraju
     nodes      = sorted( V, key=_blk_sort_key )
     node_to_id = { blk: i for i, blk in enumerate( nodes ) }
     node_names = []
@@ -147,6 +250,7 @@ class RustSchedulePass( BasePass ):
       dump_dag( top, V, E )
 
     scc_groups = _rust.schedule_sccs( len( nodes ), edges, node_names )
+    scc_groups = _template_kahn_order( scc_groups, edges, nodes, top, net_specs )
 
     constraint_objs = top._dag.constraint_objs
     onces           = top.get_all_update_once()
@@ -212,7 +316,22 @@ class RustSchedulePass( BasePass ):
     top._sched.update_schedule     = []
 
   def _schedule_ff_and_flips( s, top ):
-    top._sched.schedule_ff           = list( top.get_all_update_ff() )
+    def _ff_sort_key( blk ):
+      try:
+        host = repr( top.get_update_block_host_component( blk ) )
+      except Exception:
+        host = ""
+      code_obj = getattr( blk, "__code__", None )
+      code_key = (
+        f"{code_obj.co_filename}:{code_obj.co_firstlineno}:{blk.__name__}"
+        if code_obj is not None else blk.__name__
+      )
+      rpath = _IDX_STRIP_RE.sub( "[*]", host )
+      return ( code_key, rpath, _natural_key( host ), blk.__name__ )
+
+    top._sched.schedule_ff           = sorted(
+      top.get_all_update_ff(), key=_ff_sort_key
+    )
     top._sched.schedule_posedge_flip = []
     top._sched.rust_flip_signals     = [
       x for x in top._dsl.all_signals if x._dsl.needs_double_buffer

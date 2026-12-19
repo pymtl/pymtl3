@@ -41,10 +41,26 @@
 //     `__setitem__`) extract/validate RHS *before* calling `borrow_mut()`
 //     so self-aliasing (`b @= b`, `b <<= b`, `b[:] = b`) never panics.
 //
-// Author : Yanghui Ou
-//   Date : Dec 10, 2026; Dec 11, 2026
+// Author : Yanghui Ou, Moyang Wang
+//   Date : Dec 10, 2026; Dec 11, 2026; Dec 15, 2026
 
 use std::cmp::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+// Monotonic write epoch bumped whenever Python code mutates any `Bits`
+// value (`@=`, `<<=`, slice assignment, `_flip`). Used by `RustSimEngine`
+// for Sound Epoch-Tracked Dirty-Inport Gating on pure-RTL `sim_tick()`.
+static PY_WRITE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[inline(always)]
+pub(crate) fn bump_py_write_epoch() {
+  PY_WRITE_EPOCH.fetch_add(1, AtomicOrdering::Relaxed);
+}
+
+#[inline(always)]
+pub(crate) fn py_write_epoch() -> u64 {
+  PY_WRITE_EPOCH.load(AtomicOrdering::Relaxed)
+}
 
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{
@@ -888,22 +904,47 @@ struct WideData {
   next: Box<[u64]>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 enum BitsInner {
   Narrow { nbits: u16, val: u64, next: u64 },
   Wide { nbits: u16, data: Box<WideData> },
+  Arena32 { nbits: u16, val: *mut u32, next: *mut u32 },
+  Arena64 { nbits: u16, val: *mut u64, next: *mut u64 },
+}
+
+enum BitsView<'a> {
+  Narrow(u16, u64),
+  Wide(u16, &'a [u64]),
 }
 
 // `#[pyclass(subclass)]` allows Python `Bits1`..`Bits512` classes in
 // `bits_import.py` to subclass `Bits` with `__slots__ = ()`.
 #[pyclass(subclass, module = "pymtl3._rust")]
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Bits {
   inner: BitsInner,
 }
 
+// SAFETY: Raw pointers inside `Arena32` / `Arena64` belong to the active
+// `RustSimEngine` arena, are detached before the engine drops, and are
+// only dereferenced while holding the Python GIL.
+unsafe impl Send for Bits {}
+unsafe impl Sync for Bits {}
+
+impl Clone for Bits {
+  fn clone(&self) -> Self {
+    match self.view() {
+      BitsView::Narrow(nbits, val) => Bits::from_u64_unchecked(nbits, val),
+      BitsView::Wide(nbits, limbs) => {
+        Bits::from_wide_unchecked(nbits, limbs.to_vec().into_boxed_slice())
+      }
+    }
+  }
+}
+
 // Compile-time check (like C++ `static_assert`): keeps `Bits` strictly 24
-// bytes so `Bits1`..`Bits64` fit in CPython's 64-byte allocator pool.
+// bytes even with `Arena32`/`Arena64` so `Bits1`..`Bits64` fit in
+// CPython's 64-byte allocator pool.
 const _: () = assert!(std::mem::size_of::<Bits>() == 24);
 
 //------------------------------------------------------------------------
@@ -939,11 +980,28 @@ impl Bits {
   }
 
   #[inline(always)]
+  fn view(&self) -> BitsView<'_> {
+    match &self.inner {
+      BitsInner::Narrow { nbits, val, .. } => BitsView::Narrow(*nbits, *val),
+      BitsInner::Arena32 { nbits, val, .. } => {
+        // SAFETY: Arena slot is valid while attached; GIL is held.
+        BitsView::Narrow(*nbits, unsafe { **val as u64 })
+      }
+      BitsInner::Arena64 { nbits, val, .. } => {
+        // SAFETY: Arena slot is valid while attached; GIL is held.
+        BitsView::Narrow(*nbits, unsafe { **val })
+      }
+      BitsInner::Wide { nbits, data } => BitsView::Wide(*nbits, &data.val),
+    }
+  }
+
+  #[inline(always)]
   pub fn nbits_raw(&self) -> u16 {
     match &self.inner {
-      BitsInner::Narrow { nbits, .. } | BitsInner::Wide { nbits, .. } => {
-        *nbits
-      }
+      BitsInner::Narrow { nbits, .. }
+      | BitsInner::Wide { nbits, .. }
+      | BitsInner::Arena32 { nbits, .. }
+      | BitsInner::Arena64 { nbits, .. } => *nbits,
     }
   }
 
@@ -951,7 +1009,124 @@ impl Bits {
   pub fn val_u64(&self) -> u64 {
     match &self.inner {
       BitsInner::Narrow { val, .. } => *val,
+      BitsInner::Arena32 { val, .. } => unsafe { **val as u64 },
+      BitsInner::Arena64 { val, .. } => unsafe { **val },
       BitsInner::Wide { data, .. } => data.val[0],
+    }
+  }
+
+  #[inline(always)]
+  fn set_val_u64(&mut self, v: u64) {
+    match &mut self.inner {
+      BitsInner::Narrow { nbits, val, .. } => *val = v & mask64(*nbits),
+      BitsInner::Arena32 { nbits, val, .. } => unsafe {
+        **val = (v & mask64(*nbits)) as u32;
+      },
+      BitsInner::Arena64 { nbits, val, .. } => unsafe {
+        **val = v & mask64(*nbits);
+      },
+      BitsInner::Wide { .. } => unreachable!(),
+    }
+  }
+
+  #[inline(always)]
+  fn set_next_u64(&mut self, v: u64) {
+    match &mut self.inner {
+      BitsInner::Narrow { nbits, next, .. } => *next = v & mask64(*nbits),
+      BitsInner::Arena32 { nbits, next, .. } => unsafe {
+        **next = (v & mask64(*nbits)) as u32;
+      },
+      BitsInner::Arena64 { nbits, next, .. } => unsafe {
+        **next = v & mask64(*nbits);
+      },
+      BitsInner::Wide { .. } => unreachable!(),
+    }
+  }
+
+  #[inline(always)]
+  fn next_u64(&self) -> u64 {
+    match &self.inner {
+      BitsInner::Narrow { next, .. } => *next,
+      BitsInner::Arena32 { next, .. } => unsafe { **next as u64 },
+      BitsInner::Arena64 { next, .. } => unsafe { **next },
+      BitsInner::Wide { data, .. } => data.next[0],
+    }
+  }
+
+  // Attaches a <= 32-bit `Bits` object to a contiguous 4-byte arena slot,
+  // preserving its current `val` and `next`.
+  #[cfg(feature = "jit")]
+  pub(crate) fn attach_arena32(
+    &mut self,
+    val_ptr: *mut u32,
+    next_ptr: *mut u32,
+  ) {
+    let nbits = self.nbits_raw();
+    debug_assert!(nbits <= 32);
+    let cur_v = self.val_u64() as u32;
+    let cur_n = self.next_u64() as u32;
+    unsafe {
+      if next_ptr != val_ptr {
+        *next_ptr = cur_n;
+      }
+      *val_ptr = cur_v;
+    }
+    self.inner = BitsInner::Arena32 {
+      nbits,
+      val: val_ptr,
+      next: next_ptr,
+    };
+  }
+
+  // Attaches a <= 64-bit `Bits` object to a contiguous 8-byte arena slot,
+  // preserving its current `val` and `next`.
+  #[cfg(feature = "jit")]
+  pub(crate) fn attach_arena64(
+    &mut self,
+    val_ptr: *mut u64,
+    next_ptr: *mut u64,
+  ) {
+    let nbits = self.nbits_raw();
+    debug_assert!(nbits <= 64);
+    let cur_v = self.val_u64();
+    let cur_n = self.next_u64();
+    unsafe {
+      if next_ptr != val_ptr {
+        *next_ptr = cur_n;
+      }
+      *val_ptr = cur_v;
+    }
+    self.inner = BitsInner::Arena64 {
+      nbits,
+      val: val_ptr,
+      next: next_ptr,
+    };
+  }
+
+  // Detaches an arena-backed `Bits` back into standalone inline `Narrow`
+  // storage before the owning `RustSimEngine` drops its arena buffers.
+  #[cfg(feature = "jit")]
+  pub(crate) fn detach_arena(&mut self) {
+    match self.inner {
+      BitsInner::Arena32 { nbits, val, next } => {
+        let cur_v = unsafe { *val as u64 };
+        let cur_n = unsafe { *next as u64 };
+        self.inner = BitsInner::Narrow {
+          nbits,
+          val: cur_v,
+          next: cur_n,
+        };
+      }
+      BitsInner::Arena64 { nbits, val, next } => {
+        let cur_v = unsafe { *val };
+        let cur_n = unsafe { *next };
+        self.inner = BitsInner::Narrow {
+          nbits,
+          val: cur_v,
+          next: cur_n,
+        };
+      }
+      _ => {}
     }
   }
 
@@ -959,7 +1134,7 @@ impl Bits {
   fn wide_limbs(&self) -> &[u64] {
     match &self.inner {
       BitsInner::Wide { data, .. } => &data.val,
-      BitsInner::Narrow { .. } => unreachable!(),
+      _ => unreachable!(),
     }
   }
 
@@ -974,6 +1149,8 @@ impl Bits {
   pub(crate) fn flip_in_place(&mut self) {
     match &mut self.inner {
       BitsInner::Narrow { val, next, .. } => *val = *next,
+      BitsInner::Arena32 { val, next, .. } => unsafe { **val = **next },
+      BitsInner::Arena64 { val, next, .. } => unsafe { **val = **next },
       BitsInner::Wide { data, .. } => {
         data.val.copy_from_slice(&data.next);
       }
@@ -982,8 +1159,7 @@ impl Bits {
 
   // Returns raw `(val_ptr, next_ptr, nbits, nwords)` pointers into this
   // `Bits` storage for zero-copy JIT execution. Both pointers stay valid
-  // and stable as long as the owning `Py<Bits>` stays alive (a `Bits`
-  // instance never changes `nbits` or switches between `Narrow`/`Wide`).
+  // and stable as long as the owning `Py<Bits>` stays alive.
   #[cfg(feature = "jit")]
   #[inline(always)]
   pub(crate) fn raw_storage_ptrs(
@@ -992,6 +1168,12 @@ impl Bits {
     match &mut self.inner {
       BitsInner::Narrow { nbits, val, next } => {
         (val as *mut u64, next as *mut u64, u32::from(*nbits), 1u32)
+      }
+      BitsInner::Arena32 { nbits, val, next } => {
+        (*val as *mut u64, *next as *mut u64, u32::from(*nbits), 1u32)
+      }
+      BitsInner::Arena64 { nbits, val, next } => {
+        (*val, *next, u32::from(*nbits), 1u32)
       }
       BitsInner::Wide { nbits, data } => (
         data.val.as_mut_ptr(),
@@ -1006,18 +1188,18 @@ impl Bits {
   #[inline(always)]
   pub(crate) fn num_words(&self) -> usize {
     match &self.inner {
-      BitsInner::Narrow { .. } => 1,
       BitsInner::Wide { data, .. } => data.val.len(),
+      _ => 1,
     }
   }
 
   // Copies current value words into `out[..self.num_words()]`.
   #[inline(always)]
   pub(crate) fn snapshot_words(&self, out: &mut [u64]) {
-    match &self.inner {
-      BitsInner::Narrow { val, .. } => out[0] = *val,
-      BitsInner::Wide { data, .. } => {
-        out[..data.val.len()].copy_from_slice(&data.val);
+    match self.view() {
+      BitsView::Narrow(_, val) => out[0] = val,
+      BitsView::Wide(_, limbs) => {
+        out[..limbs.len()].copy_from_slice(limbs);
       }
     }
   }
@@ -1025,11 +1207,9 @@ impl Bits {
   // Returns `true` iff current value matches `snap[..self.num_words()]`.
   #[inline(always)]
   pub(crate) fn matches_snapshot(&self, snap: &[u64]) -> bool {
-    match &self.inner {
-      BitsInner::Narrow { val, .. } => *val == snap[0],
-      BitsInner::Wide { data, .. } => {
-        data.val.as_ref() == &snap[..data.val.len()]
-      }
+    match self.view() {
+      BitsView::Narrow(_, val) => val == snap[0],
+      BitsView::Wide(_, limbs) => limbs == &snap[..limbs.len()],
     }
   }
 
@@ -1045,14 +1225,14 @@ impl Bits {
   ) -> usize {
     let start = lo as usize;
     if width <= 64 {
-      let v = match &self.inner {
-        BitsInner::Narrow { val, .. } => (*val >> start) & mask64(width),
-        BitsInner::Wide { data, .. } => {
+      let v = match self.view() {
+        BitsView::Narrow(_, val) => (val >> start) & mask64(width),
+        BitsView::Wide(_, limbs) => {
           let w = start / 64;
           let o = start % 64;
-          let lo_part = data.val[w] >> o;
-          let hi_part = if o != 0 && w + 1 < data.val.len() {
-            data.val[w + 1] << (64 - o)
+          let lo_part = limbs[w] >> o;
+          let hi_part = if o != 0 && w + 1 < limbs.len() {
+            limbs[w + 1] << (64 - o)
           } else {
             0
           };
@@ -1100,6 +1280,23 @@ impl Bits {
           *val = (*val & !m) | ((src[0] & mask64(width)) << start);
         }
       }
+      BitsInner::Arena32 { nbits, val, .. } => unsafe {
+        if start == 0 && width == *nbits {
+          **val = (src[0] & mask64(*nbits)) as u32;
+        } else {
+          let m = mask64(width) << start;
+          let cur = **val as u64;
+          **val = ((cur & !m) | ((src[0] & mask64(width)) << start)) as u32;
+        }
+      },
+      BitsInner::Arena64 { nbits, val, .. } => unsafe {
+        if start == 0 && width == *nbits {
+          **val = src[0] & mask64(*nbits);
+        } else {
+          let m = mask64(width) << start;
+          **val = (**val & !m) | ((src[0] & mask64(width)) << start);
+        }
+      },
       BitsInner::Wide { nbits, data } => {
         if start == 0 && width == *nbits {
           let k = data.val.len();
@@ -1120,13 +1317,11 @@ impl Bits {
   // distinct `Bits` of identical bitwidth.
   #[inline(always)]
   pub(crate) fn copy_whole_from(&mut self, src: &Bits) {
+    if self.nbits_raw() <= 64 && src.nbits_raw() <= 64 {
+      self.set_val_u64(src.val_u64());
+      return;
+    }
     match (&mut self.inner, &src.inner) {
-      (
-        BitsInner::Narrow { val: dst_v, .. },
-        BitsInner::Narrow { val: src_v, .. },
-      ) => {
-        *dst_v = *src_v;
-      }
       (
         BitsInner::Wide { data: dst_d, .. },
         BitsInner::Wide { data: src_d, .. },
@@ -1166,13 +1361,9 @@ impl Bits {
     &self,
     py: Python<'py>,
   ) -> PyResult<Bound<'py, PyAny>> {
-    match &self.inner {
-      BitsInner::Narrow { val, .. } => {
-        Ok((*val).into_pyobject(py)?.into_any())
-      }
-      BitsInner::Wide { nbits, data } => {
-        wide_to_py_uint(py, &data.val, *nbits)
-      }
+    match self.view() {
+      BitsView::Narrow(_, val) => Ok(val.into_pyobject(py)?.into_any()),
+      BitsView::Wide(nbits, limbs) => wide_to_py_uint(py, limbs, nbits),
     }
   }
 
@@ -1514,19 +1705,19 @@ impl Bits {
   fn extract_index_isize(obj: &Bound<'_, PyAny>) -> Option<isize> {
     if let Ok(b) = obj.cast::<Bits>() {
       let b_ref = b.borrow();
-      return match &b_ref.inner {
-        BitsInner::Narrow { val, .. } => {
-          if *val <= isize::MAX as u64 {
-            Some(*val as isize)
+      return match b_ref.view() {
+        BitsView::Narrow(_, val) => {
+          if val <= isize::MAX as u64 {
+            Some(val as isize)
           } else {
             None
           }
         }
-        BitsInner::Wide { data, .. } => {
-          if data.val[1..].iter().all(|&w| w == 0)
-            && data.val[0] <= isize::MAX as u64
+        BitsView::Wide(_, limbs) => {
+          if limbs[1..].iter().all(|&w| w == 0)
+            && limbs[0] <= isize::MAX as u64
           {
-            Some(data.val[0] as isize)
+            Some(limbs[0] as isize)
           } else {
             None
           }
@@ -1671,19 +1862,17 @@ impl Bits {
 
   // Interprets the bitvector as a two's-complement signed Python `int`.
   fn int<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-    match &self.inner {
-      BitsInner::Narrow { nbits, val, .. } => {
-        let sign_bit = 1u64 << (*nbits - 1);
-        if (*val & sign_bit) != 0 {
-          let signed = (*val as i128) - (1i128 << *nbits);
+    match self.view() {
+      BitsView::Narrow(nbits, val) => {
+        let sign_bit = 1u64 << (nbits - 1);
+        if (val & sign_bit) != 0 {
+          let signed = (val as i128) - (1i128 << nbits);
           Ok(signed.into_pyobject(py)?.into_any())
         } else {
-          Ok((*val).into_pyobject(py)?.into_any())
+          Ok(val.into_pyobject(py)?.into_any())
         }
       }
-      BitsInner::Wide { nbits, data } => {
-        wide_to_py_sint(py, &data.val, *nbits)
-      }
+      BitsView::Wide(nbits, limbs) => wide_to_py_sint(py, limbs, nbits),
     }
   }
 
@@ -1699,36 +1888,28 @@ impl Bits {
   }
 
   fn __bool__(&self) -> bool {
-    match &self.inner {
-      BitsInner::Narrow { val, .. } => *val != 0,
-      BitsInner::Wide { data, .. } => !wide_is_zero(&data.val),
+    match self.view() {
+      BitsView::Narrow(_, val) => val != 0,
+      BitsView::Wide(_, limbs) => !wide_is_zero(limbs),
     }
   }
 
   // Delegates to Python's exact `hash((nbits, uint))` so `hash(Bits)` is
   // bit-identical to `PythonBits` across all CPython versions.
   fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
-    match &self.inner {
-      BitsInner::Narrow { nbits, val, .. } => {
-        (*nbits, *val).into_pyobject(py)?.hash()
+    match self.view() {
+      BitsView::Narrow(nbits, val) => {
+        (nbits, val).into_pyobject(py)?.hash()
       }
-      BitsInner::Wide { nbits, data } => {
-        let u = wide_to_py_uint(py, &data.val, *nbits)?;
-        PyTuple::new(py, [(*nbits).into_pyobject(py)?.into_any(), u])?
-          .hash()
+      BitsView::Wide(nbits, limbs) => {
+        let u = wide_to_py_uint(py, limbs, nbits)?;
+        PyTuple::new(py, [nbits.into_pyobject(py)?.into_any(), u])?.hash()
       }
     }
   }
 
   fn clone(&self) -> Self {
-    match &self.inner {
-      BitsInner::Narrow { nbits, val, .. } => {
-        Bits::from_u64_unchecked(*nbits, *val)
-      }
-      BitsInner::Wide { nbits, data } => {
-        Bits::from_wide_unchecked(*nbits, data.val.clone())
-      }
-    }
+    <Self as Clone>::clone(self)
   }
 
   fn __copy__(&self) -> Self {
@@ -1778,16 +1959,13 @@ impl Bits {
     v: &Bound<'_, PyAny>,
   ) -> PyResult<()> {
     if slf.is(v) {
+      bump_py_write_epoch();
       return Ok(());
     }
     let nbits = slf.borrow().nbits_raw();
     if nbits <= 64 {
       let new_v = Self::extract_assign_u64(nbits, v, "@=")?;
-      if let BitsInner::Narrow { ref mut val, .. } =
-        slf.borrow_mut().inner
-      {
-        *val = new_v;
-      }
+      slf.borrow_mut().set_val_u64(new_v);
     } else {
       let limbs = Self::extract_assign_wide(nbits, v, "@=")?;
       if let BitsInner::Wide { ref mut data, .. } = slf.borrow_mut().inner
@@ -1796,6 +1974,7 @@ impl Bits {
         data.val.copy_from_slice(&limbs);
       }
     }
+    bump_py_write_epoch();
     Ok(())
   }
 
@@ -1804,22 +1983,20 @@ impl Bits {
     v: &Bound<'_, PyAny>,
   ) -> PyResult<()> {
     if slf.is(v) {
-      match &mut slf.borrow_mut().inner {
-        BitsInner::Narrow { val, next, .. } => *next = *val,
-        BitsInner::Wide { data, .. } => {
-          data.next.copy_from_slice(&data.val)
-        }
+      let mut br = slf.borrow_mut();
+      if br.nbits_raw() <= 64 {
+        let cur = br.val_u64();
+        br.set_next_u64(cur);
+      } else if let BitsInner::Wide { ref mut data, .. } = br.inner {
+        data.next.copy_from_slice(&data.val);
       }
+      bump_py_write_epoch();
       return Ok(());
     }
     let nbits = slf.borrow().nbits_raw();
     if nbits <= 64 {
       let new_v = Self::extract_assign_u64(nbits, v, "<<=")?;
-      if let BitsInner::Narrow { ref mut next, .. } =
-        slf.borrow_mut().inner
-      {
-        *next = new_v;
-      }
+      slf.borrow_mut().set_next_u64(new_v);
     } else {
       let limbs = Self::extract_assign_wide(nbits, v, "<<=")?;
       if let BitsInner::Wide { ref mut data, .. } = slf.borrow_mut().inner
@@ -1828,16 +2005,13 @@ impl Bits {
         data.next.copy_from_slice(&limbs);
       }
     }
+    bump_py_write_epoch();
     Ok(())
   }
 
   fn _flip(&mut self) {
-    match &mut self.inner {
-      BitsInner::Narrow { val, next, .. } => *val = *next,
-      BitsInner::Wide { data, .. } => {
-        data.val.copy_from_slice(&data.next)
-      }
-    }
+    self.flip_in_place();
+    bump_py_write_epoch();
   }
 
   //----------------------------------------------------------------------
@@ -1845,17 +2019,14 @@ impl Bits {
   //----------------------------------------------------------------------
 
   fn __add__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-    match &self.inner {
-      BitsInner::Narrow { nbits, val, .. } => {
-        let r = Self::extract_binop_u64(*nbits, other, "+")?;
-        Ok(Bits::from_u64_unchecked(*nbits, val.wrapping_add(r)))
+    match self.view() {
+      BitsView::Narrow(nbits, val) => {
+        let r = Self::extract_binop_u64(nbits, other, "+")?;
+        Ok(Bits::from_u64_unchecked(nbits, val.wrapping_add(r)))
       }
-      BitsInner::Wide { nbits, data } => {
-        let r = Self::extract_binop_wide(*nbits, other, "+")?;
-        Ok(Bits::from_wide_unchecked(
-          *nbits,
-          wide_add(&data.val, &r, *nbits),
-        ))
+      BitsView::Wide(nbits, limbs) => {
+        let r = Self::extract_binop_wide(nbits, other, "+")?;
+        Ok(Bits::from_wide_unchecked(nbits, wide_add(limbs, &r, nbits)))
       }
     }
   }
@@ -1865,49 +2036,40 @@ impl Bits {
   }
 
   fn __sub__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-    match &self.inner {
-      BitsInner::Narrow { nbits, val, .. } => {
-        let r = Self::extract_binop_u64(*nbits, other, "-")?;
-        Ok(Bits::from_u64_unchecked(*nbits, val.wrapping_sub(r)))
+    match self.view() {
+      BitsView::Narrow(nbits, val) => {
+        let r = Self::extract_binop_u64(nbits, other, "-")?;
+        Ok(Bits::from_u64_unchecked(nbits, val.wrapping_sub(r)))
       }
-      BitsInner::Wide { nbits, data } => {
-        let r = Self::extract_binop_wide(*nbits, other, "-")?;
-        Ok(Bits::from_wide_unchecked(
-          *nbits,
-          wide_sub(&data.val, &r, *nbits),
-        ))
+      BitsView::Wide(nbits, limbs) => {
+        let r = Self::extract_binop_wide(nbits, other, "-")?;
+        Ok(Bits::from_wide_unchecked(nbits, wide_sub(limbs, &r, nbits)))
       }
     }
   }
 
   fn __rsub__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-    match &self.inner {
-      BitsInner::Narrow { nbits, val, .. } => {
-        let l = Self::extract_binop_u64(*nbits, other, "-")?;
-        Ok(Bits::from_u64_unchecked(*nbits, l.wrapping_sub(*val)))
+    match self.view() {
+      BitsView::Narrow(nbits, val) => {
+        let l = Self::extract_binop_u64(nbits, other, "-")?;
+        Ok(Bits::from_u64_unchecked(nbits, l.wrapping_sub(val)))
       }
-      BitsInner::Wide { nbits, data } => {
-        let l = Self::extract_binop_wide(*nbits, other, "-")?;
-        Ok(Bits::from_wide_unchecked(
-          *nbits,
-          wide_sub(&l, &data.val, *nbits),
-        ))
+      BitsView::Wide(nbits, limbs) => {
+        let l = Self::extract_binop_wide(nbits, other, "-")?;
+        Ok(Bits::from_wide_unchecked(nbits, wide_sub(&l, limbs, nbits)))
       }
     }
   }
 
   fn __mul__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-    match &self.inner {
-      BitsInner::Narrow { nbits, val, .. } => {
-        let r = Self::extract_binop_u64(*nbits, other, "*")?;
-        Ok(Bits::from_u64_unchecked(*nbits, val.wrapping_mul(r)))
+    match self.view() {
+      BitsView::Narrow(nbits, val) => {
+        let r = Self::extract_binop_u64(nbits, other, "*")?;
+        Ok(Bits::from_u64_unchecked(nbits, val.wrapping_mul(r)))
       }
-      BitsInner::Wide { nbits, data } => {
-        let r = Self::extract_binop_wide(*nbits, other, "*")?;
-        Ok(Bits::from_wide_unchecked(
-          *nbits,
-          wide_mul(&data.val, &r, *nbits),
-        ))
+      BitsView::Wide(nbits, limbs) => {
+        let r = Self::extract_binop_wide(nbits, other, "*")?;
+        Ok(Bits::from_wide_unchecked(nbits, wide_mul(limbs, &r, nbits)))
       }
     }
   }
@@ -1917,20 +2079,20 @@ impl Bits {
   }
 
   fn __floordiv__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-    match &self.inner {
-      BitsInner::Narrow { nbits, val, .. } => {
-        let r = Self::extract_binop_u64(*nbits, other, "//")?;
+    match self.view() {
+      BitsView::Narrow(nbits, val) => {
+        let r = Self::extract_binop_u64(nbits, other, "//")?;
         if r == 0 {
           return Err(PyZeroDivisionError::new_err(
             "integer division or modulo by zero",
           ));
         }
-        Ok(Bits::from_u64_unchecked(*nbits, *val / r))
+        Ok(Bits::from_u64_unchecked(nbits, val / r))
       }
-      BitsInner::Wide { nbits, data } => {
-        let r = Self::extract_binop_wide(*nbits, other, "//")?;
-        match wide_div_rem(&data.val, &r) {
-          Some((q, _)) => Ok(Bits::from_wide_unchecked(*nbits, q)),
+      BitsView::Wide(nbits, limbs) => {
+        let r = Self::extract_binop_wide(nbits, other, "//")?;
+        match wide_div_rem(limbs, &r) {
+          Some((q, _)) => Ok(Bits::from_wide_unchecked(nbits, q)),
           None => Err(PyZeroDivisionError::new_err(
             "integer division or modulo by zero",
           )),
@@ -1940,20 +2102,20 @@ impl Bits {
   }
 
   fn __rfloordiv__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-    match &self.inner {
-      BitsInner::Narrow { nbits, val, .. } => {
-        let l = Self::extract_binop_u64(*nbits, other, "//")?;
-        if *val == 0 {
+    match self.view() {
+      BitsView::Narrow(nbits, val) => {
+        let l = Self::extract_binop_u64(nbits, other, "//")?;
+        if val == 0 {
           return Err(PyZeroDivisionError::new_err(
             "integer division or modulo by zero",
           ));
         }
-        Ok(Bits::from_u64_unchecked(*nbits, l / *val))
+        Ok(Bits::from_u64_unchecked(nbits, l / val))
       }
-      BitsInner::Wide { nbits, data } => {
-        let l = Self::extract_binop_wide(*nbits, other, "//")?;
-        match wide_div_rem(&l, &data.val) {
-          Some((q, _)) => Ok(Bits::from_wide_unchecked(*nbits, q)),
+      BitsView::Wide(nbits, limbs) => {
+        let l = Self::extract_binop_wide(nbits, other, "//")?;
+        match wide_div_rem(&l, limbs) {
+          Some((q, _)) => Ok(Bits::from_wide_unchecked(nbits, q)),
           None => Err(PyZeroDivisionError::new_err(
             "integer division or modulo by zero",
           )),
@@ -1963,20 +2125,20 @@ impl Bits {
   }
 
   fn __mod__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-    match &self.inner {
-      BitsInner::Narrow { nbits, val, .. } => {
-        let r = Self::extract_binop_u64(*nbits, other, "%")?;
+    match self.view() {
+      BitsView::Narrow(nbits, val) => {
+        let r = Self::extract_binop_u64(nbits, other, "%")?;
         if r == 0 {
           return Err(PyZeroDivisionError::new_err(
             "integer division or modulo by zero",
           ));
         }
-        Ok(Bits::from_u64_unchecked(*nbits, *val % r))
+        Ok(Bits::from_u64_unchecked(nbits, val % r))
       }
-      BitsInner::Wide { nbits, data } => {
-        let r = Self::extract_binop_wide(*nbits, other, "%")?;
-        match wide_div_rem(&data.val, &r) {
-          Some((_, rem)) => Ok(Bits::from_wide_unchecked(*nbits, rem)),
+      BitsView::Wide(nbits, limbs) => {
+        let r = Self::extract_binop_wide(nbits, other, "%")?;
+        match wide_div_rem(limbs, &r) {
+          Some((_, rem)) => Ok(Bits::from_wide_unchecked(nbits, rem)),
           None => Err(PyZeroDivisionError::new_err(
             "integer division or modulo by zero",
           )),
@@ -1986,20 +2148,20 @@ impl Bits {
   }
 
   fn __rmod__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-    match &self.inner {
-      BitsInner::Narrow { nbits, val, .. } => {
-        let l = Self::extract_binop_u64(*nbits, other, "%")?;
-        if *val == 0 {
+    match self.view() {
+      BitsView::Narrow(nbits, val) => {
+        let l = Self::extract_binop_u64(nbits, other, "%")?;
+        if val == 0 {
           return Err(PyZeroDivisionError::new_err(
             "integer division or modulo by zero",
           ));
         }
-        Ok(Bits::from_u64_unchecked(*nbits, l % *val))
+        Ok(Bits::from_u64_unchecked(nbits, l % val))
       }
-      BitsInner::Wide { nbits, data } => {
-        let l = Self::extract_binop_wide(*nbits, other, "%")?;
-        match wide_div_rem(&l, &data.val) {
-          Some((_, rem)) => Ok(Bits::from_wide_unchecked(*nbits, rem)),
+      BitsView::Wide(nbits, limbs) => {
+        let l = Self::extract_binop_wide(nbits, other, "%")?;
+        match wide_div_rem(&l, limbs) {
+          Some((_, rem)) => Ok(Bits::from_wide_unchecked(nbits, rem)),
           None => Err(PyZeroDivisionError::new_err(
             "integer division or modulo by zero",
           )),
@@ -2009,16 +2171,16 @@ impl Bits {
   }
 
   fn __and__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-    match &self.inner {
-      BitsInner::Narrow { nbits, val, .. } => {
-        let r = Self::extract_binop_u64(*nbits, other, "&")?;
-        Ok(Bits::from_u64_unchecked(*nbits, *val & r))
+    match self.view() {
+      BitsView::Narrow(nbits, val) => {
+        let r = Self::extract_binop_u64(nbits, other, "&")?;
+        Ok(Bits::from_u64_unchecked(nbits, val & r))
       }
-      BitsInner::Wide { nbits, data } => {
-        let r = Self::extract_binop_wide(*nbits, other, "&")?;
+      BitsView::Wide(nbits, limbs) => {
+        let r = Self::extract_binop_wide(nbits, other, "&")?;
         let out: Box<[u64]> =
-          data.val.iter().zip(r.iter()).map(|(&a, &b)| a & b).collect();
-        Ok(Bits::from_wide_unchecked(*nbits, out))
+          limbs.iter().zip(r.iter()).map(|(&a, &b)| a & b).collect();
+        Ok(Bits::from_wide_unchecked(nbits, out))
       }
     }
   }
@@ -2028,16 +2190,16 @@ impl Bits {
   }
 
   fn __or__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-    match &self.inner {
-      BitsInner::Narrow { nbits, val, .. } => {
-        let r = Self::extract_binop_u64(*nbits, other, "|")?;
-        Ok(Bits::from_u64_unchecked(*nbits, *val | r))
+    match self.view() {
+      BitsView::Narrow(nbits, val) => {
+        let r = Self::extract_binop_u64(nbits, other, "|")?;
+        Ok(Bits::from_u64_unchecked(nbits, val | r))
       }
-      BitsInner::Wide { nbits, data } => {
-        let r = Self::extract_binop_wide(*nbits, other, "|")?;
+      BitsView::Wide(nbits, limbs) => {
+        let r = Self::extract_binop_wide(nbits, other, "|")?;
         let out: Box<[u64]> =
-          data.val.iter().zip(r.iter()).map(|(&a, &b)| a | b).collect();
-        Ok(Bits::from_wide_unchecked(*nbits, out))
+          limbs.iter().zip(r.iter()).map(|(&a, &b)| a | b).collect();
+        Ok(Bits::from_wide_unchecked(nbits, out))
       }
     }
   }
@@ -2047,16 +2209,16 @@ impl Bits {
   }
 
   fn __xor__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-    match &self.inner {
-      BitsInner::Narrow { nbits, val, .. } => {
-        let r = Self::extract_binop_u64(*nbits, other, "^")?;
-        Ok(Bits::from_u64_unchecked(*nbits, *val ^ r))
+    match self.view() {
+      BitsView::Narrow(nbits, val) => {
+        let r = Self::extract_binop_u64(nbits, other, "^")?;
+        Ok(Bits::from_u64_unchecked(nbits, val ^ r))
       }
-      BitsInner::Wide { nbits, data } => {
-        let r = Self::extract_binop_wide(*nbits, other, "^")?;
+      BitsView::Wide(nbits, limbs) => {
+        let r = Self::extract_binop_wide(nbits, other, "^")?;
         let out: Box<[u64]> =
-          data.val.iter().zip(r.iter()).map(|(&a, &b)| a ^ b).collect();
-        Ok(Bits::from_wide_unchecked(*nbits, out))
+          limbs.iter().zip(r.iter()).map(|(&a, &b)| a ^ b).collect();
+        Ok(Bits::from_wide_unchecked(nbits, out))
       }
     }
   }
@@ -2066,52 +2228,46 @@ impl Bits {
   }
 
   fn __invert__(&self) -> Self {
-    match &self.inner {
-      BitsInner::Narrow { nbits, val, .. } => {
-        Bits::from_u64_unchecked(*nbits, !*val)
+    match self.view() {
+      BitsView::Narrow(nbits, val) => {
+        Bits::from_u64_unchecked(nbits, !val)
       }
-      BitsInner::Wide { nbits, data } => {
-        let mut out: Box<[u64]> = data.val.iter().map(|&a| !a).collect();
-        mask_wide(&mut out, *nbits);
-        Bits::from_wide_unchecked(*nbits, out)
+      BitsView::Wide(nbits, limbs) => {
+        let mut out: Box<[u64]> = limbs.iter().map(|&a| !a).collect();
+        mask_wide(&mut out, nbits);
+        Bits::from_wide_unchecked(nbits, out)
       }
     }
   }
 
   fn __lshift__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-    match &self.inner {
-      BitsInner::Narrow { nbits, val, .. } => {
-        let sh = Self::extract_shift_amount(*nbits, other, "<<")?;
-        let res = if sh >= *nbits as usize {
+    match self.view() {
+      BitsView::Narrow(nbits, val) => {
+        let sh = Self::extract_shift_amount(nbits, other, "<<")?;
+        let res = if sh >= nbits as usize {
           0
         } else {
-          (*val << sh) & mask64(*nbits)
+          (val << sh) & mask64(nbits)
         };
-        Ok(Bits::from_u64_unchecked(*nbits, res))
+        Ok(Bits::from_u64_unchecked(nbits, res))
       }
-      BitsInner::Wide { nbits, data } => {
-        let sh = Self::extract_shift_amount(*nbits, other, "<<")?;
-        Ok(Bits::from_wide_unchecked(
-          *nbits,
-          wide_shl(&data.val, sh, *nbits),
-        ))
+      BitsView::Wide(nbits, limbs) => {
+        let sh = Self::extract_shift_amount(nbits, other, "<<")?;
+        Ok(Bits::from_wide_unchecked(nbits, wide_shl(limbs, sh, nbits)))
       }
     }
   }
 
   fn __rshift__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
-    match &self.inner {
-      BitsInner::Narrow { nbits, val, .. } => {
-        let sh = Self::extract_shift_amount(*nbits, other, ">>")?;
-        let res = if sh >= *nbits as usize { 0 } else { *val >> sh };
-        Ok(Bits::from_u64_unchecked(*nbits, res))
+    match self.view() {
+      BitsView::Narrow(nbits, val) => {
+        let sh = Self::extract_shift_amount(nbits, other, ">>")?;
+        let res = if sh >= nbits as usize { 0 } else { val >> sh };
+        Ok(Bits::from_u64_unchecked(nbits, res))
       }
-      BitsInner::Wide { nbits, data } => {
-        let sh = Self::extract_shift_amount(*nbits, other, ">>")?;
-        Ok(Bits::from_wide_unchecked(
-          *nbits,
-          wide_shr(&data.val, sh, *nbits),
-        ))
+      BitsView::Wide(nbits, limbs) => {
+        let sh = Self::extract_shift_amount(nbits, other, ">>")?;
+        Ok(Bits::from_wide_unchecked(nbits, wide_shr(limbs, sh, nbits)))
       }
     }
   }
@@ -2135,9 +2291,9 @@ impl Bits {
       CompareOp::Ge => ">=",
     };
 
-    let ord = match &self.inner {
-      BitsInner::Narrow { nbits, val, .. } => {
-        match Self::extract_cmp_u64(*nbits, other, op_name)? {
+    let ord = match self.view() {
+      BitsView::Narrow(nbits, val) => {
+        match Self::extract_cmp_u64(nbits, other, op_name)? {
           CmpRhs::Val(rhs) => val.cmp(&rhs),
           CmpRhs::NonInt(err) => {
             return match op {
@@ -2148,9 +2304,9 @@ impl Bits {
           }
         }
       }
-      BitsInner::Wide { nbits, data } => {
-        match Self::extract_cmp_wide(*nbits, other, op_name)? {
-          CmpRhs::Val(rhs) => wide_cmp(&data.val, &rhs),
+      BitsView::Wide(nbits, limbs) => {
+        match Self::extract_cmp_wide(nbits, other, op_name)? {
+          CmpRhs::Val(rhs) => wide_cmp(limbs, &rhs),
           CmpRhs::NonInt(err) => {
             return match op {
               CompareOp::Eq => Ok(Bits::from_u64_unchecked(1, 0)),
@@ -2183,14 +2339,12 @@ impl Bits {
     if let Ok(sl) = idx.cast::<PySlice>() {
       let (start, stop) = Self::parse_slice(nbits, sl)?;
       let width = (stop - start) as u16;
-      return match &self.inner {
-        BitsInner::Narrow { val, .. } => Ok(Bits::from_u64_unchecked(
+      return match self.view() {
+        BitsView::Narrow(_, val) => Ok(Bits::from_u64_unchecked(
           width,
-          (*val >> start) & mask64(width),
+          (val >> start) & mask64(width),
         )),
-        BitsInner::Wide { data, .. } => {
-          Ok(wide_get_slice(&data.val, start, width))
-        }
+        BitsView::Wide(_, limbs) => Ok(wide_get_slice(limbs, start, width)),
       };
     }
 
@@ -2209,13 +2363,13 @@ impl Bits {
       }
     };
 
-    match &self.inner {
-      BitsInner::Narrow { val, .. } => {
-        Ok(Bits::from_u64_unchecked(1, (*val >> i) & 1))
+    match self.view() {
+      BitsView::Narrow(_, val) => {
+        Ok(Bits::from_u64_unchecked(1, (val >> i) & 1))
       }
-      BitsInner::Wide { data, .. } => Ok(Bits::from_u64_unchecked(
+      BitsView::Wide(_, limbs) => Ok(Bits::from_u64_unchecked(
         1,
-        (data.val[i / 64] >> (i % 64)) & 1,
+        (limbs[i / 64] >> (i % 64)) & 1,
       )),
     }
   }
@@ -2249,16 +2403,8 @@ impl Bits {
           py_int_to_u64_checked(&pi, width, true, false, "slice")?
         };
 
-        match &mut slf.borrow_mut().inner {
-          BitsInner::Narrow { val, .. } => {
-            let m = mask64(width) << start;
-            *val = (*val & !m) | ((rhs & mask64(width)) << start);
-          }
-          BitsInner::Wide { data, .. } => {
-            let src = [rhs & mask64(width)];
-            wide_set_slice(&mut data.val, start, width, &src);
-          }
-        }
+        slf.borrow_mut().write_slice_from(start as u16, width, &[rhs]);
+        bump_py_write_epoch();
       } else {
         // Wide slice (`width > 64`) inside a wide `Bits`.
         let rhs: Box<[u64]> = if let Ok(ob) = v.cast::<Bits>() {
@@ -2281,6 +2427,7 @@ impl Bits {
         {
           wide_set_slice(&mut data.val, start, width, &rhs);
         }
+        bump_py_write_epoch();
       }
       return Ok(());
     }
@@ -2322,16 +2469,8 @@ impl Bits {
       }
     };
 
-    match &mut slf.borrow_mut().inner {
-      BitsInner::Narrow { val, .. } => {
-        *val = (*val & !(1u64 << i)) | (bit_val << i);
-      }
-      BitsInner::Wide { data, .. } => {
-        let w = i / 64;
-        let o = i % 64;
-        data.val[w] = (data.val[w] & !(1u64 << o)) | (bit_val << o);
-      }
-    }
+    slf.borrow_mut().write_slice_from(i as u16, 1, &[bit_val]);
+    bump_py_write_epoch();
     Ok(())
   }
 
@@ -2343,12 +2482,12 @@ impl Bits {
   fn __repr__(&self) -> String {
     let nbits = self.nbits_raw();
     let hex_digits = ((nbits as usize) - 1) / 4 + 1;
-    match &self.inner {
-      BitsInner::Narrow { val, .. } => {
+    match self.view() {
+      BitsView::Narrow(_, val) => {
         format!("Bits{}(0x{:0width$x})", nbits, val, width = hex_digits)
       }
-      BitsInner::Wide { data, .. } => {
-        format!("Bits{}(0x{})", nbits, wide_format_hex(&data.val, nbits))
+      BitsView::Wide(_, limbs) => {
+        format!("Bits{}(0x{})", nbits, wide_format_hex(limbs, nbits))
       }
     }
   }
@@ -2356,23 +2495,23 @@ impl Bits {
   fn __str__(&self) -> String {
     let nbits = self.nbits_raw();
     let hex_digits = ((nbits as usize) - 1) / 4 + 1;
-    match &self.inner {
-      BitsInner::Narrow { val, .. } => {
+    match self.view() {
+      BitsView::Narrow(_, val) => {
         format!("{:0width$x}", val, width = hex_digits)
       }
-      BitsInner::Wide { data, .. } => wide_format_hex(&data.val, nbits),
+      BitsView::Wide(_, limbs) => wide_format_hex(limbs, nbits),
     }
   }
 
   fn hex(&self) -> String {
     let nbits = self.nbits_raw();
     let hex_digits = ((nbits as usize) - 1) / 4 + 1;
-    match &self.inner {
-      BitsInner::Narrow { val, .. } => {
+    match self.view() {
+      BitsView::Narrow(_, val) => {
         format!("0x{:0width$x}", val, width = hex_digits)
       }
-      BitsInner::Wide { data, .. } => {
-        format!("0x{}", wide_format_hex(&data.val, nbits))
+      BitsView::Wide(_, limbs) => {
+        format!("0x{}", wide_format_hex(limbs, nbits))
       }
     }
   }
@@ -2380,23 +2519,21 @@ impl Bits {
   fn oct(&self) -> String {
     let nbits = self.nbits_raw();
     let oct_digits = ((nbits as usize) - 1) / 3 + 1;
-    match &self.inner {
-      BitsInner::Narrow { val, .. } => {
+    match self.view() {
+      BitsView::Narrow(_, val) => {
         format!("0o{:0width$o}", val, width = oct_digits)
       }
-      BitsInner::Wide { data, .. } => wide_format_oct(&data.val, nbits),
+      BitsView::Wide(_, limbs) => wide_format_oct(limbs, nbits),
     }
   }
 
   fn bin(&self) -> String {
     let nbits = self.nbits_raw();
-    match &self.inner {
-      BitsInner::Narrow { val, .. } => {
+    match self.view() {
+      BitsView::Narrow(_, val) => {
         format!("0b{:0width$b}", val, width = nbits as usize)
       }
-      BitsInner::Wide { data, .. } => {
-        wide_format_bin(&data.val, nbits, "0b", "")
-      }
+      BitsView::Wide(_, limbs) => wide_format_bin(limbs, nbits, "0b", ""),
     }
   }
 
@@ -2411,13 +2548,11 @@ impl Bits {
         "0".to_string()
       }
     } else {
-      match &self.inner {
-        BitsInner::Narrow { val, .. } => {
+      match self.view() {
+        BitsView::Narrow(_, val) => {
           format!("b{:0width$b} ", val, width = nbits as usize)
         }
-        BitsInner::Wide { data, .. } => {
-          wide_format_bin(&data.val, nbits, "b", " ")
-        }
+        BitsView::Wide(_, limbs) => wide_format_bin(limbs, nbits, "b", " "),
       }
     }
   }
@@ -2494,12 +2629,12 @@ pub fn concat(args: &Bound<'_, PyTuple>) -> PyResult<Bits> {
       let br = b.borrow();
       let nb = br.nbits_raw() as usize;
       bit_pos -= nb;
-      match &br.inner {
-        BitsInner::Narrow { val, .. } => {
-          wide_or_shifted(&mut out, bit_pos, &[*val]);
+      match br.view() {
+        BitsView::Narrow(_, val) => {
+          wide_or_shifted(&mut out, bit_pos, &[val]);
         }
-        BitsInner::Wide { data, .. } => {
-          wide_or_shifted(&mut out, bit_pos, &data.val);
+        BitsView::Wide(_, limbs) => {
+          wide_or_shifted(&mut out, bit_pos, limbs);
         }
       }
     } else {
@@ -2556,10 +2691,10 @@ pub fn zext<'py>(
       } else {
         let mut limbs =
           vec![0u64; num_limbs(target_u16)].into_boxed_slice();
-        match &br.inner {
-          BitsInner::Narrow { val, .. } => limbs[0] = *val,
-          BitsInner::Wide { data, .. } => {
-            limbs[..data.val.len()].copy_from_slice(&data.val);
+        match br.view() {
+          BitsView::Narrow(_, val) => limbs[0] = val,
+          BitsView::Wide(_, src) => {
+            limbs[..src.len()].copy_from_slice(src);
           }
         }
         Bits::from_wide_unchecked(target_u16, limbs)
@@ -2629,24 +2764,20 @@ pub fn sext<'py>(
         };
         Bits::from_u64_unchecked(target_u16, ext)
       } else {
-        let sign = match &br.inner {
-          BitsInner::Narrow { val, .. } => {
-            ((*val >> (src_nb - 1)) & 1) != 0
-          }
-          BitsInner::Wide { data, .. } => {
-            wide_sign_bit(&data.val, src_nb)
-          }
+        let sign = match br.view() {
+          BitsView::Narrow(_, val) => ((val >> (src_nb - 1)) & 1) != 0,
+          BitsView::Wide(_, src) => wide_sign_bit(src, src_nb),
         };
         let fill = if sign { u64::MAX } else { 0u64 };
         let mut limbs =
           vec![fill; num_limbs(target_u16)].into_boxed_slice();
-        match &br.inner {
-          BitsInner::Narrow { val, .. } => {
-            limbs[0] = if sign { *val | !mask64(src_nb) } else { *val };
+        match br.view() {
+          BitsView::Narrow(_, val) => {
+            limbs[0] = if sign { val | !mask64(src_nb) } else { val };
           }
-          BitsInner::Wide { data, .. } => {
-            let k = data.val.len();
-            limbs[..k].copy_from_slice(&data.val);
+          BitsView::Wide(_, src) => {
+            let k = src.len();
+            limbs[..k].copy_from_slice(src);
             if sign {
               let rem = src_nb % 64;
               if rem != 0 {
@@ -2761,11 +2892,9 @@ pub fn trunc<'py>(
 pub fn reduce_and(val: &Bound<'_, PyAny>) -> PyResult<Bits> {
   if let Ok(b) = val.cast::<Bits>() {
     let br = b.borrow();
-    let all_ones = match &br.inner {
-      BitsInner::Narrow { nbits, val, .. } => *val == mask64(*nbits),
-      BitsInner::Wide { nbits, data } => {
-        wide_is_all_ones(&data.val, *nbits)
-      }
+    let all_ones = match br.view() {
+      BitsView::Narrow(nbits, val) => val == mask64(nbits),
+      BitsView::Wide(nbits, limbs) => wide_is_all_ones(limbs, nbits),
     };
     return Ok(Bits::from_u64_unchecked(1, all_ones as u64));
   }
@@ -2801,11 +2930,11 @@ pub fn reduce_or(val: &Bound<'_, PyAny>) -> PyResult<Bits> {
 pub fn reduce_xor(val: &Bound<'_, PyAny>) -> PyResult<Bits> {
   if let Ok(b) = val.cast::<Bits>() {
     let br = b.borrow();
-    let parity = match &br.inner {
-      BitsInner::Narrow { val, .. } => val.count_ones() & 1,
-      BitsInner::Wide { data, .. } => {
+    let parity = match br.view() {
+      BitsView::Narrow(_, val) => val.count_ones() & 1,
+      BitsView::Wide(_, limbs) => {
         let mut acc = 0u64;
-        for &w in data.val.iter() {
+        for &w in limbs.iter() {
           acc ^= w;
         }
         acc.count_ones() & 1
@@ -2919,14 +3048,14 @@ pub fn write_bytearray_bits(
   if let Ok(b) = data.cast::<Bits>() {
     let br = b.borrow();
     if nbytes <= 128 {
-      match &br.inner {
-        BitsInner::Narrow { val, .. } => {
+      match br.view() {
+        BitsView::Narrow(_, val) => {
           let v = val.to_le_bytes();
           let take = nbytes.min(8);
           stack_bytes[..take].copy_from_slice(&v[..take]);
         }
-        BitsInner::Wide { data, .. } => {
-          for (i, &w) in data.val.iter().enumerate() {
+        BitsView::Wide(_, limbs) => {
+          for (i, &w) in limbs.iter().enumerate() {
             let off = i * 8;
             if off >= nbytes {
               break;
@@ -2940,12 +3069,12 @@ pub fn write_bytearray_bits(
       byte_slice = &stack_bytes[..nbytes];
     } else {
       let mut v = vec![0u8; nbytes];
-      match &br.inner {
-        BitsInner::Narrow { val, .. } => {
+      match br.view() {
+        BitsView::Narrow(_, val) => {
           v[..8].copy_from_slice(&val.to_le_bytes());
         }
-        BitsInner::Wide { data, .. } => {
-          for (i, &w) in data.val.iter().enumerate() {
+        BitsView::Wide(_, limbs) => {
+          for (i, &w) in limbs.iter().enumerate() {
             let off = i * 8;
             if off >= nbytes {
               break;

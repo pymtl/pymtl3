@@ -10,6 +10,9 @@ Diverse PyMTL3 hardware models for benchmarking Python vs C++ engines:
   5. proc_rtl_vvadd   - Hybrid RTL+CL 5-stage RISC-V ProcRTL + MagicMemoryCL
   6. proc_cl_vvadd    - Pure CL RISC-V ProcCL + MagicMemoryCL
   7. large_netlist    - Large-scale 1,000-stage register+ALU chain
+
+Author : Moyang Wang
+  Date : Dec 15, 2026
 """
 from pymtl3 import *
 from pymtl3.stdlib.basic_rtl import RegRst
@@ -268,6 +271,88 @@ class LargeNetlistTop(Component):
 
 
 # -------------------------------------------------------------------------
+# 8. Large-Scale Irregular Topology: 8-Stage x 32-PE Butterfly Network (256 PEs)
+# -------------------------------------------------------------------------
+
+class ButterflySwitchPE(Component):
+  """2x2 data-dependent compare-and-mix switching PE (non-affine shuffle network)."""
+  def construct(s):
+    s.in0  = InPort(Bits32)
+    s.in1  = InPort(Bits32)
+    s.out0 = OutPort(Bits32)
+    s.out1 = OutPort(Bits32)
+    s.m0   = Wire(Bits32)
+    s.m1   = Wire(Bits32)
+
+    @update
+    def up_switch():
+      if (s.in0 ^ s.in1) & Bits32(1):
+        s.m0 @= s.in1 + (s.in0 >> 3)
+        s.m1 @= s.in0 ^ (s.in1 << 1)
+      else:
+        s.m0 @= s.in0 + (s.in1 >> 3)
+        s.m1 @= s.in1 ^ (s.in0 << 1)
+
+    @update_ff
+    def up_reg():
+      if s.reset:
+        s.out0 <<= 0
+        s.out1 <<= 0
+      else:
+        s.out0 <<= s.m0
+        s.out1 <<= s.m1
+
+
+class ButterflyNetTop(Component):
+  """8-stage Omega/butterfly switching network (64 lanes = 32 PEs/stage = 256 PEs).
+
+  Exercises irregular non-affine inter-stage bit-shuffle wiring and conditional
+  data-dependent switching muxes across 514 blocks and 576 32-bit registers.
+  """
+  def construct(s, nstages=8, nlanes=64):
+    assert nlanes % 2 == 0
+    npe = nlanes // 2
+    s.sig_out = OutPort(Bits32)
+    s.src = [Wire(Bits32) for _ in range(nlanes)]
+    s.pes = [[ButterflySwitchPE() for _ in range(npe)] for _ in range(nstages)]
+
+    # Stage 0 inputs from stimulus generators
+    for p in range(npe):
+      s.pes[0][p].in0 //= s.src[2 * p]
+      s.pes[0][p].in1 //= s.src[2 * p + 1]
+
+    # Irregular perfect-shuffle + stage-dependent stride permutation between stages
+    for st in range(nstages - 1):
+      stride = 1 << (st % 5)
+      for lane in range(nlanes):
+        # Perfect shuffle with stage-varying XOR permutation (non-affine!)
+        dst_lane = (((lane << 1) | (lane >> 5)) & (nlanes - 1)) ^ stride
+        src_pe, src_port = lane // 2, lane % 2
+        dst_pe, dst_port = dst_lane // 2, dst_lane % 2
+        src_sig = s.pes[st][src_pe].out0 if src_port == 0 else s.pes[st][src_pe].out1
+        if dst_port == 0:
+          s.pes[st + 1][dst_pe].in0 //= src_sig
+        else:
+          s.pes[st + 1][dst_pe].in1 //= src_sig
+
+    @update_ff
+    def up_stim():
+      if s.reset:
+        for i in range(nlanes):
+          s.src[i] <<= Bits32((i * 0x9e3779b1 + 0x13579bdf) & 0xffffffff)
+      else:
+        for i in range(nlanes):
+          s.src[i] <<= (s.src[i] + Bits32(i * 3 + 7)) ^ (s.src[i] >> 5)
+
+    @update
+    def up_digest():
+      acc = Bits32(0)
+      for p in range(npe):
+        acc = acc ^ s.pes[nstages - 1][p].out0 ^ s.pes[nstages - 1][p].out1
+      s.sig_out @= acc
+
+
+# -------------------------------------------------------------------------
 # Benchmark Registry
 # -------------------------------------------------------------------------
 
@@ -327,7 +412,50 @@ def build_benchmark(name):
         lambda: LargeNetlistTop(N=1000),
         2000,
         True,
-        "Large-scale 1,000-stage register+adder chain (2000 blocks)",
+        "Large-scale 1,000-stage register+adder chain (2,001 blocks)",
+    )
+  if name == "pipeline_512":
+    return (
+        "pure_rtl",
+        lambda: Pipeline64Top(nstages=512),
+        5000,
+        True,
+        "Large-scale 512-stage heterogeneous 32-bit ALU pipeline (1,025 blocks)",
+    )
+  if name == "systolic_16x16":
+    return (
+        "pure_rtl",
+        lambda: Systolic4x4Top(dim=16),
+        5000,
+        True,
+        "Large-scale 16x16 32-bit systolic MAC array (256 PEs, 514 blocks)",
+    )
+  if name == "butterfly_256":
+    return (
+        "pure_rtl",
+        lambda: ButterflyNetTop(nstages=8, nlanes=64),
+        5000,
+        True,
+        "Large-scale 8-stage 256-PE irregular butterfly switch network (514 blocks)",
+    )
+  if name == "large_netlist_4000":
+    return (
+        "pure_rtl",
+        lambda: LargeNetlistTop(N=4000),
+        1000,
+        True,
+        "Extra-large 4,000-stage register+adder chain (8,001 blocks)",
+    )
+  if name.startswith("riscv_multicore_"):
+    nc = int(name.split("_")[-1])
+    from benchmarks.multicore_riscv import MultiCoreRiscvTop
+    cyc = 2000 if nc <= 4 else (1000 if nc <= 8 else 500)
+    return (
+        "pure_rtl",
+        lambda nc=nc: MultiCoreRiscvTop(num_cores=nc),
+        cyc,
+        True,
+        f"Mamba DAC'18-style {nc}-core 5-stage RTL RISC-V multicore running matmul",
     )
   raise ValueError(f"Unknown benchmark: {name}")
 
@@ -340,4 +468,18 @@ ALL_BENCHMARKS = [
     "proc_rtl_vvadd",
     "proc_cl_vvadd",
     "large_netlist_1000",
+    "pipeline_512",
+    "systolic_16x16",
+    "butterfly_256",
+    "large_netlist_4000",
+    "riscv_multicore_1",
+    "riscv_multicore_32",
+]
+
+LARGE_BENCHMARKS = [
+    "large_netlist_1000",
+    "pipeline_512",
+    "systolic_16x16",
+    "butterfly_256",
+    "large_netlist_4000",
 ]

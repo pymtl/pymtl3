@@ -1,8 +1,18 @@
+//========================================================================
+// cpp_bits.h
+//========================================================================
+// Author : Moyang Wang
+//   Date : Dec 15, 2026
+
 #pragma once
 
 #include "cpp_bits_abi.h"
 
 extern PyTypeObject CppBitsType;
+
+// Monotonic counter incremented whenever Python mutates any CppBitsObject via @=
+// or slice @=; used by CppSimEngine for sound dirty-inport gating.
+extern uint64_t g_py_write_epoch;
 
 // Fast constructors for internal C++ use
 CppBitsObject* CppBits_NewU64(uint32_t nbits, uint64_t val);

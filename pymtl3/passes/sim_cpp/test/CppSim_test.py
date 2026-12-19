@@ -4,6 +4,9 @@ CppSim_test.py
 ========================================================================
 Comprehensive correctness and equivalence tests for CppSimPassGroup and
 CppCompiledPassGroup vs PyMTL3's original DefaultPassGroup.
+
+Author : Moyang Wang
+  Date : Dec 15, 2026
 """
 import pytest
 
@@ -438,3 +441,341 @@ def test_sim_tick_n_batch_execution(pg_cls):
   dut.sim_tick_n(5000)
   assert dut.out == 5000
   assert dut.sim_cycle_count() == 5003  # 3 reset cycles + 5000 ticks
+
+
+#-------------------------------------------------------------------------
+# Arena / Compiler Soundness Regression Tests (ISCA PC Audit)
+#-------------------------------------------------------------------------
+
+def test_ping_pong_64bit_only_odd_cycles():
+  class Stage64( Component ):
+    def construct( s ):
+      s.in_ = InPort( Bits64 )
+      s.out = OutPort( Bits64 )
+      @update_ff
+      def up_ff():
+        if s.reset:
+          s.out <<= 0
+        else:
+          s.out <<= s.in_ + 1
+
+  class Chain64( Component ):
+    def construct( s, N=8 ):
+      s.seed = Wire( Bits64 )
+      s.elems = [ Stage64() for _ in range( N ) ]
+      s.out = OutPort( Bits64 )
+      s.elems[0].in_ //= s.seed
+      for i in range( 1, N ):
+        s.elems[i].in_ //= s.elems[i-1].out
+      @update_ff
+      def up_seed():
+        if s.reset:
+          s.seed <<= 1
+        else:
+          s.seed <<= s.seed + 3
+      @update
+      def up_out():
+        s.out @= s.elems[N-1].out
+
+  ref = Chain64( 8 )
+  ref.apply( DefaultPassGroup() )
+  dut = Chain64( 8 )
+  dut.apply( CppCompiledPassGroup() )
+
+  for n in ( 1, 3, 7, 15, 31 ):
+    ref.sim_reset()
+    dut.sim_reset()
+    for _ in range( n ):
+      ref.sim_tick()
+    dut.sim_tick_n( n )
+    assert int( dut.out ) == int( ref.out )
+
+
+def test_if_conversion_intra_branch_war_hazard():
+  class WarHazard( Component ):
+    def construct( s ):
+      s.cond = InPort( Bits1 )
+      s.x = InPort( Bits32 )
+      s.y = InPort( Bits32 )
+      s.a = OutPort( Bits32 )
+      s.b = OutPort( Bits32 )
+      @update
+      def up_war():
+        s.b @= 10
+        if s.cond:
+          s.a @= s.b + 1
+          s.b @= s.x
+        else:
+          s.b @= s.y
+          s.a @= s.b + 2
+
+  ref = WarHazard()
+  ref.apply( DefaultPassGroup() )
+  dut = WarHazard()
+  dut.apply( CppCompiledPassGroup() )
+  ref.sim_reset()
+  dut.sim_reset()
+
+  for cond, x, y in ( (0, 5, 20), (1, 7, 30), (0, 11, 40), (1, 13, 50) ):
+    ref.cond @= cond; ref.x @= x; ref.y @= y
+    dut.cond @= cond; dut.x @= x; dut.y @= y
+    ref.sim_tick()
+    dut.sim_tick()
+    assert int( dut.a ) == int( ref.a ) and int( dut.b ) == int( ref.b )
+
+
+def test_cross_iteration_comb_ff_no_unsound_fusion():
+  class CrossIterNode( Component ):
+    def construct( s ):
+      s.a = InPort( Bits32 )
+      s.b = InPort( Bits32 )
+      s.w = OutPort( Bits32 )
+      s.q = OutPort( Bits32 )
+      @update
+      def up_comb():
+        s.w @= s.a ^ 0x5a5a5a5a
+      @update_ff
+      def up_ff():
+        if s.reset:
+          s.q <<= 1
+        else:
+          s.q <<= s.w + s.b
+
+  class CrossIterRing( Component ):
+    def construct( s, N=8 ):
+      s.nodes = [ CrossIterNode() for _ in range( N ) ]
+      s.out = OutPort( Bits32 )
+      for i in range( N ):
+        s.nodes[i].a //= s.nodes[i].q
+        s.nodes[i].b //= s.nodes[(i + 1) % N].w
+      @update
+      def up_out():
+        acc = Bits32( 0 )
+        for i in range( N ):
+          acc ^= s.nodes[i].q
+        s.out @= acc
+
+  ref = CrossIterRing( 8 )
+  ref.apply( DefaultPassGroup() )
+  dut = CrossIterRing( 8 )
+  dut.apply( CppCompiledPassGroup() )
+  ref.sim_reset()
+  dut.sim_reset()
+  for _ in range( 25 ):
+    ref.sim_tick()
+  dut.sim_tick_n( 25 )
+  assert int( dut.out ) == int( ref.out )
+
+
+def test_cpp_epoch_dirty_inport_lshift_flip():
+  class SimplePass( Component ):
+    def construct( s ):
+      s.in_ = InPort( Bits32 )
+      s.out = OutPort( Bits32 )
+      s.reg_ = Wire( Bits32 )
+      @update
+      def up_c():
+        s.out @= s.in_ + s.reg_
+      @update_ff
+      def up_f():
+        if s.reset:
+          s.reg_ <<= 0
+        else:
+          s.reg_ <<= s.in_
+
+  dut = SimplePass()
+  dut.apply( CppCompiledPassGroup() )
+  dut.sim_reset()
+  dut.sim_tick()
+  # Mutate via <<= and _flip() (not @=): epoch must bump so init_up re-evaluates!
+  dut.in_ <<= 42
+  dut.in_._flip()
+  dut.sim_tick()
+  assert int( dut.reg_ ) == 42
+  assert int( dut.out ) == 84
+
+
+def test_cpp_small_mux_sext_and_multicore_riscv_4core_parity():
+  from benchmarks.multicore_riscv import MultiCoreRiscvTop
+  for nc in ( 1, 2, 4 ):
+    ref = MultiCoreRiscvTop( nc ); ref.elaborate(); ref.apply( DefaultPassGroup() ); ref.sim_reset()
+    dut = MultiCoreRiscvTop( nc ); dut.elaborate(); dut.apply( CppCompiledPassGroup() ); dut.sim_reset()
+    for _ in range( 300 ):
+      ref.sim_tick()
+    dut.sim_tick_n( 300 )
+    assert int( dut.sig_out ) == int( ref.sig_out )
+    assert int( dut.total_commits ) == int( ref.total_commits )
+    assert dut._sim.cpp_stats["ping_pong_safe"] is True
+    if nc == 4:
+      assert dut._sim.cpp_stats["rolled_batches"] >= 80
+    # Verify mid-run sim_reset() works cleanly
+    ref.sim_reset()
+    dut.sim_reset()
+    for _ in range( 100 ):
+      ref.sim_tick()
+    dut.sim_tick_n( 100 )
+    assert int( dut.sig_out ) == int( ref.sig_out )
+    assert int( dut.total_commits ) == int( ref.total_commits )
+
+
+def test_cpp_inplace_c32_slab_soundness_positive_and_negative():
+  class SafeMemCore( Component ):
+    def construct( s ):
+      s.idx = Wire( Bits4 )
+      s.rf  = [ Wire( Bits32 ) for _ in range( 16 ) ]
+      s.ram = [ Wire( Bits32 ) for _ in range( 16 ) ]
+      s.rf_rd = Wire( Bits32 )
+      s.out   = OutPort( Bits32 )
+      @update
+      def up_rd():
+        s.rf_rd @= s.rf[ ( s.idx + 3 ) & 15 ]
+      @update_ff
+      def up_rf():
+        if s.reset:
+          s.idx <<= 0
+        else:
+          s.idx <<= s.idx + 1
+          s.rf[ s.idx ] <<= zext( s.idx, 32 ) * 0x101 + s.rf_rd + 1
+      @update_ff
+      def up_ram():
+        if s.reset:
+          s.out <<= 0
+        else:
+          old_v = s.ram[ s.idx ]
+          s.out <<= s.out ^ old_v ^ s.rf_rd
+          s.ram[ s.idx ] <<= old_v + s.rf_rd + 7
+
+  class SafeMemTop( Component ):
+    def construct( s ):
+      s.core = SafeMemCore()
+      s.out  = OutPort( Bits32 )
+      s.out //= s.core.out
+
+  ref = SafeMemTop(); ref.apply( DefaultPassGroup() ); ref.sim_reset()
+  dut = SafeMemTop(); dut.apply( CppCompiledPassGroup() ); dut.sim_reset()
+  for _ in range( 80 ):
+    ref.sim_tick()
+  dut.sim_tick_n( 80 )
+  assert int( dut.out ) == int( ref.out )
+  assert dut._sim.cpp_stats["ping_pong_safe"] is True
+
+  class CrossFfCore( Component ):
+    def construct( s ):
+      s.idx = Wire( Bits4 )
+      s.mem = [ Wire( Bits32 ) for _ in range( 16 ) ]
+      s.out = OutPort( Bits32 )
+      @update_ff
+      def up_w():
+        if s.reset:
+          s.idx <<= 0
+        else:
+          s.idx <<= s.idx + 1
+          s.mem[ s.idx ] <<= zext( s.idx, 32 ) * 17 + 3
+      @update_ff
+      def up_r():
+        if s.reset:
+          s.out <<= 0
+        else:
+          s.out <<= s.out ^ s.mem[ s.idx ]
+
+  class CrossFfTop( Component ):
+    def construct( s ):
+      s.core = CrossFfCore()
+      s.out  = OutPort( Bits32 )
+      s.out //= s.core.out
+
+  ref2 = CrossFfTop(); ref2.apply( DefaultPassGroup() ); ref2.sim_reset()
+  dut2 = CrossFfTop(); dut2.apply( CppCompiledPassGroup() ); dut2.sim_reset()
+  for _ in range( 60 ):
+    ref2.sim_tick()
+  dut2.sim_tick_n( 60 )
+  assert int( dut2.out ) == int( ref2.out )
+  assert dut2._sim.cpp_stats["ping_pong_safe"] is False
+
+  class RawSameFfCore( Component ):
+    def construct( s ):
+      s.idx = Wire( Bits4 )
+      s.mem = [ Wire( Bits32 ) for _ in range( 16 ) ]
+      s.out = OutPort( Bits32 )
+      @update_ff
+      def up_raw():
+        if s.reset:
+          s.idx <<= 0
+          s.out <<= 0
+        else:
+          s.idx <<= s.idx + 1
+          s.mem[ s.idx ] <<= zext( s.idx, 32 ) * 31 + 5
+          s.out <<= s.out ^ s.mem[ s.idx ]
+
+  class RawSameFfTop( Component ):
+    def construct( s ):
+      s.core = RawSameFfCore()
+      s.out  = OutPort( Bits32 )
+      s.out //= s.core.out
+
+  ref3 = RawSameFfTop(); ref3.apply( DefaultPassGroup() ); ref3.sim_reset()
+  dut3 = RawSameFfTop(); dut3.apply( CppCompiledPassGroup() ); dut3.sim_reset()
+  for _ in range( 60 ):
+    ref3.sim_tick()
+  dut3.sim_tick_n( 60 )
+  assert int( dut3.out ) == int( ref3.out )
+  assert dut3._sim.cpp_stats["ping_pong_safe"] is False
+
+
+def test_cpp_false_bitstruct_scc_decycling_soundness():
+  @bitstruct
+  class PairMsg:
+    a: Bits16
+    b: Bits16
+
+  class FalseCycleMod( Component ):
+    def construct( s ):
+      s.in_  = InPort( PairMsg )
+      s.out  = OutPort( PairMsg )
+      s.reg_ = Wire( Bits16 )
+      @update
+      def up_split():
+        s.out.a @= s.reg_ + 1
+        s.out.b @= s.in_.a ^ 0x1234
+      @update_ff
+      def up_ff():
+        if s.reset:
+          s.reg_ <<= 5
+        else:
+          s.reg_ <<= s.in_.b + 3
+
+  class FalseCycleTop( Component ):
+    def construct( s ):
+      s.m = FalseCycleMod()
+      s.m.in_.a //= s.m.out.a
+      s.m.in_.b //= s.m.out.b
+      s.res = OutPort( Bits16 )
+      s.res //= s.m.out.b
+
+  ref = FalseCycleTop(); ref.apply( DefaultPassGroup() ); ref.sim_reset()
+  dut = FalseCycleTop(); dut.apply( CppCompiledPassGroup() ); dut.sim_reset()
+  for _ in range( 40 ):
+    ref.sim_tick()
+  dut.sim_tick_n( 40 )
+  assert int( dut.res ) == int( ref.res )
+  assert dut._sim.cpp_stats["ping_pong_safe"] is True
+
+
+def test_cpp_64bit_only_ff_ping_pong_odd_cycles():
+  class Only64BitCounter( Component ):
+    def construct( s ):
+      s.out = OutPort( Bits64 )
+      @update_ff
+      def up_ff():
+        if s.reset:
+          s.out <<= Bits64( 0x100000000 )
+        else:
+          s.out <<= s.out + Bits64( 0x100000001 )
+
+  ref = Only64BitCounter(); ref.apply( DefaultPassGroup() ); ref.sim_reset()
+  dut = Only64BitCounter(); dut.apply( CppCompiledPassGroup() ); dut.sim_reset()
+  for _ in range( 7 ):
+    ref.sim_tick()
+  dut.sim_tick_n( 7 )
+  assert int( dut.out ) == int( ref.out )
+  assert dut._sim.cpp_stats["ping_pong_safe"] is True
