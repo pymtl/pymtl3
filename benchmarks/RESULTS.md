@@ -4,7 +4,7 @@
 - **Toolchains**: Verilator 5.054 2026-11-01 rev vUNKNOWN-built20261101 | rustc 1.100.1 (20ddd0171 2026-11-25) (Homebrew) | Chisel 7.17.0 (CIRCT firtool-1.162.0)
 - **Methodology**: median of 3 steady-state runs per configuration in isolated subprocesses; bit-exact output signature verified across all engines on every workload.
 - **Engines**:
-  - `py-default` / `py-mamba`: Pure-Python PyMTL3 (`DefaultPassGroup` / `Mamba2020`, `PYMTL_BITS=1`)
+  - `py-default` / `py-mamba` (CPython): Pure-Python PyMTL3 (`DefaultPassGroup` / `Mamba2020`, `PYMTL_BITS=1` on CPython; note that `Mamba2020` was co-designed for PyPy's tracing JIT + RPython `Bits` in DAC'18, so on CPython `py-mamba` matches `py-default`)
   - `py-verilator`: PyMTL3 `VerilogTranslationImportPass` (`-O3`) + `DefaultPassGroup`
   - `chisel-verilator`: PyMTL3 `ChiselTranslationPass` → `scala-cli` + Chisel 7 + CIRCT `firtool` → `VerilogVerilatorImportPass` (`-O3`) + `DefaultPassGroup`
   - `rust-runtime` / `rust-compiled` / `rust-compiled-batch`: `yo-rust-sim` (`RustSimPassGroup` zero-JIT / `RustCompiledPassGroup` Cranelift JIT `sim_tick` & `sim_tick_n`)
@@ -12,7 +12,7 @@
 
 ## 1. Per-Cycle `sim_tick()` Throughput (Cycles / Second & Speedup vs `py-default`)
 
-| Benchmark | Type | Cycles | `py-default` | `py-mamba` | `rust-runtime` | `cpp-runtime` | `rust-compiled` | `cpp-compiled` | `py-verilator` (-O3) | `chisel-verilator` (-O3) |
+| Benchmark | Type | Cycles | `py-default` | `py-mamba` (CPython) | `rust-runtime` | `cpp-runtime` | `rust-compiled` | `cpp-compiled` | `py-verilator` (-O3) | `chisel-verilator` (-O3) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `pipeline_64` | pure_rtl | 20,000 | 3.3K/s (1.0x) | 3.3K/s (**1.0x**) | 19.9K/s (**6.0x**) | 48.5K/s (**14.6x**) | 23.40M/s (**7053.5x**) | 11.71M/s (**3530.8x**) | 473.9K/s (**142.9x**) | 466.8K/s (**140.7x**) |
 | `systolic_4x4` | pure_rtl | 20,000 | 21.4K/s (1.0x) | 21.6K/s (**1.0x**) | 85.5K/s (**4.0x**) | 145.2K/s (**6.8x**) | 23.78M/s (**1112.7x**) | 29.15M/s (**1363.5x**) | 463.5K/s (**21.7x**) | 462.0K/s (**21.6x**) |
@@ -71,11 +71,11 @@
 
 Reproducing Mamba (DAC 2018, Section 5 & Figure 4) across 1, 2, 4, 8, 16, and 32 five-stage pipelined RTL RISC-V cores (`ProcRTL` + `NullXcelRTL` + `SimpleMemRTL`) running parallel integer matrix multiplication (87 to 2,753 update blocks; 100% bit-exact signature & commit count verified across all 8 engines and all 6 core counts):
 
-| Cores (`C`) | `py-mamba` | `py-verilator` (`sim_tick`) | `verilator-native` (`-O3`) | `rust-compiled` (`sim_tick`) | **`rust-compiled-batch`** (`sim_tick_n`) | `cpp-compiled` (`sim_tick`) | **`cpp-compiled-batch`** (`sim_tick_n`) | Cold Build (VN / Rust / C++17) |
+| Cores (`C`) | `py-mamba` (CPython) | `py-verilator` (`sim_tick`) | `verilator-native` (`-O3`) | `rust-compiled` (`sim_tick`) | **`rust-compiled-batch`** (`sim_tick_n`) | `cpp-compiled` (`sim_tick`) | **`cpp-compiled-batch`** (`sim_tick_n`) | Cold Build (VN / Rust / C++17) |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **1** | 3.5K/s | 322.2K/s | 15.76M/s | 10.21M/s | **25.28M/s (1.60× VN)** | 13.46M/s | **22.97M/s (1.46× VN)** | 2.12s / 55ms / 348ms |
-| **2** | 1.7K/s | 299.4K/s | 9.76M/s | 6.14M/s | **11.62M/s (1.19× VN)** | 7.48M/s | **11.06M/s (1.13× VN)** | 2.19s / 106ms / 884ms |
-| **4** | 854/s | 307.8K/s | 5.04M/s | 4.50M/s | **7.10M/s (1.41× VN)** | 4.49M/s | **6.74M/s (1.34× VN)** | 2.29s / 130ms / 1.48s |
-| **8** | 433/s | 289.3K/s | 2.33M/s | **2.90M/s (1.24× VN)** | **3.76M/s (1.61× VN)** | **2.60M/s (1.12× VN)** | **3.25M/s (1.39× VN)** | 2.57s / 266ms / 1.94s |
-| **16** | 214/s | 247.6K/s | 1.17M/s | **1.49M/s (1.28× VN)** | **1.62M/s (1.39× VN)** | **1.40M/s (1.20× VN)** | **1.55M/s (1.33× VN)** | 3.08s / 562ms / 2.58s |
-| **32** | 95/s | 192.0K/s | 553.6K/s | **786.5K/s (1.42× VN)** | **830.3K/s (1.50× VN)** | **711.4K/s (1.29× VN)** | **752.4K/s (1.36× VN)** | 4.15s / 1.08s / 3.76s |
+| **1** | 3.4K/s | 311.4K/s | 15.68M/s | 10.85M/s | **25.12M/s (1.60× VN)** | 13.41M/s | **23.42M/s (1.49× VN)** | 2.10s / **55ms** / 351ms |
+| **2** | 1.7K/s | 299.7K/s | 10.03M/s | 6.24M/s | **11.63M/s (1.16× VN)** | 7.63M/s | **11.02M/s (1.10× VN)** | 2.14s / **106ms** / 863ms |
+| **4** | 885/s | 306.5K/s | 5.09M/s | 4.51M/s | **7.06M/s (1.39× VN)** | 4.45M/s | **6.74M/s (1.32× VN)** | 2.23s / **127ms** / 1.44s |
+| **8** | 432/s | 289.5K/s | 2.34M/s | **2.89M/s (1.24× VN)** | **3.80M/s (1.62× VN)** | **2.59M/s (1.11× VN)** | **3.24M/s (1.39× VN)** | 2.52s / **259ms** / 1.95s |
+| **16** | 223/s | 253.0K/s | 1.18M/s | **1.49M/s (1.26× VN)** | **1.62M/s (1.38× VN)** | **1.41M/s (1.19× VN)** | **1.56M/s (1.32× VN)** | 3.04s / **553ms** / 2.54s |
+| **32** | 98/s | 188.7K/s | 553.8K/s | **790.8K/s (1.43× VN)** | **866.2K/s (1.56× VN)** | **713.1K/s (1.29× VN)** | **758.7K/s (1.37× VN)** | 4.12s / **1.02s** / 3.68s |
