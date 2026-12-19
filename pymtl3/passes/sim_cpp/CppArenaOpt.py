@@ -682,17 +682,51 @@ def find_fusable_comb_ff_pairs(up_tokens, ff_tokens, all_external_read_ids):
   for rid in all_external_read_ids:
     reader_count[rid] += 2
 
-  comb_batches = [t[1] for t in up_tokens if t[0] == "rolled" and t[1].blocks[0].all_u32]
+  # Compute signals written by each token in up_tokens so we can verify that
+  # no input read by a fused comb batch C is overwritten later in up_tokens.
+  token_writes = []
+  for tok in up_tokens:
+    kind = tok[0]
+    wset = set()
+    if kind == "block_ir":
+      wset.update(tok[1].write_ids)
+    elif kind == "rolled":
+      for blk in tok[1].blocks:
+        wset.update(blk.write_ids)
+    elif kind == "net":
+      for _src, _slo, dst, _dlo, _w in tok[1]:
+        if dst is not None:
+          wset.add(id(dst))
+    elif kind in ("scc_ir", "hybrid_scc_ir"):
+      # Conservatively treat all signals referenced in an SCC as written
+      for item in tok[1:]:
+        if isinstance(item, set):
+          wset.update(item)
+    token_writes.append(wset)
+
+  writes_after = [set() for _ in range(len(up_tokens))]
+  running_w = set()
+  for idx in range(len(up_tokens) - 1, -1, -1):
+    writes_after[idx] = set(running_w)
+    running_w.update(token_writes[idx])
+
+  comb_batches = [
+      (idx, t[1]) for idx, t in enumerate(up_tokens)
+      if t[0] == "rolled" and t[1].blocks[0].all_u32
+  ]
   ff_batches = [t[1] for t in ff_tokens if t[0] == "rolled" and t[1].blocks[0].all_u32]
 
   fused = []
   used_comb = set()
   used_ff = set()
 
-  for cb in comb_batches:
+  for cb_idx, cb in comb_batches:
     if cb.batch_id in used_comb:
       continue
     if not cb.blocks[0].is_pure_comb_assigns:
+      continue
+    # Soundness: no input read by C may be overwritten later in up_tokens
+    if any(rid in writes_after[cb_idx] for rid in cb.read_ids):
       continue
     M = len(cb.blocks)
     # Collect comb batch's written output param lists

@@ -972,6 +972,9 @@ PyObject* Engine_tick(CppSimEngineObject* self, PyObject*) {
                 return nullptr;
             }
         }
+        // Invalidate comb_valid before committing FF state so a mid-tick
+        // combinational loop exception cannot leave comb_valid stale.
+        self->comb_valid = false;
         int rc = self->fast_plan.tick_ff_up(
             self->arena_ff32_v, self->arena_ff32_nx, self->arena_comb32,
             self->arena_ff64_v, self->arena_ff64_nx, self->arena_comb64,
@@ -1017,6 +1020,9 @@ PyObject* Engine_tick_n(CppSimEngineObject* self, PyObject* arg) {
                 return nullptr;
             }
         }
+        // Invalidate comb_valid before committing FF state so a mid-batch
+        // combinational loop exception cannot leave comb_valid stale.
+        self->comb_valid = false;
         int rc = self->fast_plan.batch_loop(
             static_cast<uint64_t>(n),
             self->arena_ff32_v, self->arena_ff32_nx, self->arena_comb32,

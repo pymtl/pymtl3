@@ -638,14 +638,42 @@ class CppPrepareSimPass(PrepareSimPass):
           except ValueError:
             pass
 
-      def _resolves_to_arr(node):
-        if isinstance(node, _ast.Attribute) and isinstance(node.value, _ast.Name):
-          obj = host if node.value.id in ("s", "self") else env.get(node.value.id)
-          if obj is not None and hasattr(obj, node.attr):
-            val = getattr(obj, node.attr)
-            if isinstance(val, list) and len(val) == len(arr_objs) and all(id(x) in target_ids for x in val):
-              return True
+      def _contains_target(val):
+        if id(val) in target_ids:
+          return True
+        if isinstance(val, (list, tuple)):
+          return any(_contains_target(x) for x in val)
         return False
+
+      def _resolve_node(node):
+        if isinstance(node, _ast.Name):
+          if node.id in ("s", "self"):
+            return True, host
+          if node.id in env:
+            return True, env[node.id]
+          return False, None
+        if isinstance(node, _ast.Attribute):
+          ok, base = _resolve_node(node.value)
+          if ok and base is not None and hasattr(base, node.attr):
+            return True, getattr(base, node.attr)
+          return False, None
+        if isinstance(node, _ast.Subscript):
+          ok, base = _resolve_node(node.value)
+          if ok and isinstance(base, (list, tuple)) and isinstance(node.slice, _ast.Constant) and isinstance(node.slice.value, int):
+            try:
+              return True, base[node.slice.value]
+            except Exception:
+              return False, None
+          return False, None
+        return False, None
+
+      def _resolves_to_arr(node):
+        ok, val = _resolve_node(node)
+        if not ok:
+          # Fail closed: if a subscript base cannot be statically resolved,
+          # conservatively assume it could alias the target array.
+          return True
+        return _contains_target(val)
 
       def _expr_reads_arr(node):
         for sub in _ast.walk(node):
@@ -923,10 +951,24 @@ class CppPrepareSimPass(PrepareSimPass):
           or any(ak not in promoted_bases for ak in builder.scalar_dyn_arrays)
       )
       has_wide_ff = any(b.nbits > 64 for b in arena_flip_bits)
+      # Soundness precondition (iv): disqualify ping-pong if any compiled
+      # helper accesses a <=64-bit flip-flop via canonical S[slot] pointers
+      # (which always reference unswapped F32I/F64I).
+      import re as _re
+      narrow_ff_slots = {
+          builder._sig_id_to_slot[id(b)]
+          for b in (arena.ff32_objs + arena.ff64_objs)
+          if id(b) in builder._sig_id_to_slot
+      }
+      used_canon_slots = {
+          int(m) for m in _re.findall(r"\bS\[(\d+)\]", "\n".join(builder.func_defs))
+      }
+      has_canon_narrow_ff = bool(narrow_ff_slots & used_canon_slots)
       ping_pong_safe = (
           self.enable_ping_pong
           and not has_wide_ff
           and not has_unpromoted_dyn_arr
+          and not has_canon_narrow_ff
           and (len(arena.ff32_objs) > 0 or len(arena.ff64_objs) > 0)
           and all(id(b) in all_uncond_ff for b in arena_flip_bits)
       )

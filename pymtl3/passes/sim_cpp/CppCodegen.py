@@ -575,7 +575,24 @@ class CppKernelBuilder:
     )
     src = header + "\n".join(self.static_decls) + "\n\n" + "\n\n".join(self.func_defs) + "\n"
 
-    key = hashlib.sha256(f"abi={abi_ver}\n{src}".encode("utf-8")).hexdigest()[:24]
+    here = os.path.dirname(os.path.abspath(__file__))
+    csrc_dir = os.path.join(here, "csrc")
+    py_inc = sysconfig.get_path("include")
+    cxx = os.environ.get("CXX", "clang++" if platform.system() == "Darwin" else "g++")
+    mach = platform.machine().lower()
+    if platform.system() == "Darwin" and mach in ("arm64", "aarch64"):
+      arch_flag = "-mcpu=native"
+      extra_flags = [arch_flag, "-undefined", "dynamic_lookup"]
+    elif platform.system() == "Darwin":
+      arch_flag = "-march=native"
+      extra_flags = [arch_flag, "-undefined", "dynamic_lookup"]
+    else:
+      arch_flag = "-march=native"
+      extra_flags = [arch_flag]
+
+    key = hashlib.sha256(
+        f"abi={abi_ver}\ncxx={cxx}\narch={arch_flag}\n{src}".encode("utf-8")
+    ).hexdigest()[:24]
     if cache_dir is None:
       cache_dir = os.path.join(tempfile.gettempdir(), "pymtl3_cpp_cache")
     os.makedirs(cache_dir, exist_ok=True)
@@ -589,11 +606,6 @@ class CppKernelBuilder:
     with open(cpp_path, "w", encoding="utf-8") as f:
       f.write(src)
 
-    here = os.path.dirname(os.path.abspath(__file__))
-    csrc_dir = os.path.join(here, "csrc")
-    py_inc = sysconfig.get_path("include")
-    cxx = os.environ.get("CXX", "clang++" if platform.system() == "Darwin" else "g++")
-
     cmd = [
         cxx,
         "-std=c++17",
@@ -602,15 +614,7 @@ class CppKernelBuilder:
         "-shared",
         f"-I{py_inc}",
         f"-I{csrc_dir}",
-    ]
-    mach = platform.machine().lower()
-    if platform.system() == "Darwin" and mach in ("arm64", "aarch64"):
-      cmd += ["-mcpu=native", "-undefined", "dynamic_lookup"]
-    elif platform.system() == "Darwin":
-      cmd += ["-march=native", "-undefined", "dynamic_lookup"]
-    else:
-      cmd += ["-march=native"]
-    cmd += [cpp_path, "-o", tmp_so]
+    ] + extra_flags + [cpp_path, "-o", tmp_so]
 
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:

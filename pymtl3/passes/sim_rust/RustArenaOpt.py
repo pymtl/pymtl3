@@ -983,10 +983,44 @@ def discover_rolled_batches( token_list, is_ff, batch_counter_start=0,
 def find_fusable_comb_ff_pairs( up_tokens, ff_tokens, protected_ids=None ):
   """Find rolled comb batches whose outputs are consumed solely by a paired
   rolled FF batch (1-to-1) and never read elsewhere or exposed as top ports."""
-  comb_batches = [ t[1] for t in up_tokens if t[0] == "rolled" ]
+  comb_batches = [ (idx, t[1]) for idx, t in enumerate( up_tokens ) if t[0] == "rolled" ]
   ff_batches   = [ t[1] for t in ff_tokens if t[0] == "rolled" ]
   if not comb_batches or not ff_batches:
     return []
+
+  # Compute suffix write sets across up_tokens so fusion only defers a comb
+  # batch C into posedge FF execution when no input read by C is overwritten
+  # later in the combinational schedule.
+  token_writes = []
+  for tok in up_tokens:
+    k = tok[0]
+    wset = set()
+    if k == "block_ir":
+      wset.update( tok[1].write_ids )
+    elif k == "rolled":
+      for blk in tok[1].blocks:
+        wset.update( blk.write_ids )
+    elif k == "net":
+      for _src_obj, _slo, dst, _dlo, _w, _cv in tok[1]:
+        if dst is not None:
+          wset.add( id( dst ) )
+    elif k == "native_scc":
+      for st in tok[1]:
+        if st[0] == "block_ir":
+          wset.update( st[1].write_ids )
+        elif st[0] == "net":
+          for _src_obj, _slo, dst, _dlo, _w, _cv in st[1]:
+            if dst is not None:
+              wset.add( id( dst ) )
+      for wb in tok[2]:
+        wset.add( id( wb ) )
+    token_writes.append( wset )
+
+  writes_after = [ set() for _ in range( len( up_tokens ) ) ]
+  running_w = set()
+  for idx in range( len( up_tokens ) - 1, -1, -1 ):
+    writes_after[idx] = set( running_w )
+    running_w.update( token_writes[idx] )
 
   reader_counts = defaultdict( int )
   for tok in up_tokens:
@@ -1030,9 +1064,12 @@ def find_fusable_comb_ff_pairs( up_tokens, ff_tokens, protected_ids=None ):
 
   fused = []
   used_ff = set()
-  for cb in comb_batches:
+  for cb_idx, cb in comb_batches:
     ir0 = cb.blocks[0]
     if not ir0.is_pure_comb_assigns:
+      continue
+    # Soundness: no input read by C may be overwritten later in up_tokens
+    if any( oid in writes_after[cb_idx] for oid in cb.read_ids ):
       continue
     M = len( cb.blocks )
     comb_out_seqs = {}

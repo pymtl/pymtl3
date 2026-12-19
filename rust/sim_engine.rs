@@ -1341,6 +1341,9 @@ impl RustSimEngine {
       }
 
       if let Some(batch_fn) = plan.batch_fn {
+        // Invalidate `comb_clean` before committing FF updates so a mid-batch
+        // combinational loop exception cannot leave `comb_clean` stale.
+        self.comb_clean.store(false, Ordering::Relaxed);
         let rc = unsafe {
           batch_fn(
             n as u64, f32_i, f32_o, c32, f64_i, f64_o, c64, ptrs, meta,
