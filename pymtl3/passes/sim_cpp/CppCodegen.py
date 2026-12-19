@@ -532,17 +532,18 @@ class CppKernelBuilder:
       lines.append("    uint32_t* _tmp32 = _f32_a; _f32_a = _f32_b; _f32_b = _tmp32;")
       lines.append("    uint64_t* _tmp64 = _f64_a; _f64_a = _f64_b; _f64_b = _tmp64;")
       lines.append("  }")
-      lines.append("  if (_f32_a != F32I) {")
       if n_ff32 > 0:
+        lines.append("  if (_f32_a != F32I) {")
         lines.append(f"    std::memcpy(F32I, _f32_a, {n_ff32 * 4}ULL);")
-      if n_ff64 > 0:
-        lines.append(f"    std::memcpy(F64I, _f64_a, {n_ff64 * 8}ULL);")
-      lines.append("  } else {")
-      if n_ff32 > 0:
+        lines.append("  } else {")
         lines.append(f"    std::memcpy(F32O, F32I, {n_ff32 * 4}ULL);")
+        lines.append("  }")
       if n_ff64 > 0:
+        lines.append("  if (_f64_a != F64I) {")
+        lines.append(f"    std::memcpy(F64I, _f64_a, {n_ff64 * 8}ULL);")
+        lines.append("  } else {")
         lines.append(f"    std::memcpy(F64O, F64I, {n_ff64 * 8}ULL);")
-      lines.append("  }")
+        lines.append("  }")
     else:
       # General safe batch loop (supports wide FFs and conditional RegEnRst FFs)
       lines.append("  for (uint64_t _t = 0; _t < n_cycles; ++_t) {")

@@ -1245,6 +1245,9 @@ impl RustSimEngine {
         }
       }
 
+      // Invalidate `comb_clean` before committing FF updates so an exception
+      // during post-edge combinational evaluation cannot leave it stale.
+      self.comb_clean.store(false, Ordering::Relaxed);
       for &f in &plan.tick_ff_up {
         if unsafe {
           f(f32_i, f32_o, c32, f64_i, f64_o, c64, ptrs, meta)
@@ -1354,7 +1357,10 @@ impl RustSimEngine {
         }
       } else {
         for _ in 0..n {
-          for &f in &plan.tick_ff_up {
+          // Invalidate `comb_clean` before committing FF updates so an exception
+      // during post-edge combinational evaluation cannot leave it stale.
+      self.comb_clean.store(false, Ordering::Relaxed);
+      for &f in &plan.tick_ff_up {
             if unsafe {
               f(f32_i, f32_o, c32, f64_i, f64_o, c64, ptrs, meta)
             } != 0

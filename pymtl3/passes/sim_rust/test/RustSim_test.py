@@ -782,3 +782,23 @@ def test_false_bitstruct_scc_decycling_and_true_cycle_soundness():
   dut.sim_tick_n( 40 )
   assert int( dut.res ) == int( ref.res )
   assert dut._sim.rust_stats["ping_pong_safe"] is True
+
+
+def test_rust_64bit_only_ff_ping_pong_odd_cycles():
+  class Only64BitCounter( Component ):
+    def construct( s ):
+      s.out = OutPort( Bits64 )
+      @update_ff
+      def up_ff():
+        if s.reset:
+          s.out <<= Bits64( 0x100000000 )
+        else:
+          s.out <<= s.out + Bits64( 0x100000001 )
+
+  ref = Only64BitCounter(); ref.apply( DefaultPassGroup() ); ref.sim_reset()
+  dut = Only64BitCounter(); dut.apply( RustCompiledPassGroup() ); dut.sim_reset()
+  for _ in range( 7 ):
+    ref.sim_tick()
+  dut.sim_tick_n( 7 )
+  assert int( dut.out ) == int( ref.out )
+  assert dut._sim.rust_stats["ping_pong_safe"] is True
