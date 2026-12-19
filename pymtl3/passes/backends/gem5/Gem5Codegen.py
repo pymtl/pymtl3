@@ -38,9 +38,15 @@ from .InterfaceIntrospector import ComponentInterfaceSpec
 
 
 def camel_to_snake(name: str) -> str:
-  """Convert PascalCase / CamelCase SimObject name to snake_case file stem."""
-  s1 = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
-  return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1).lower()
+  """Convert PascalCase / CamelCase SimObject name to snake_case file stem.
+
+  Preserves common acronym runs (e.g., ``PyMTLRV64GCCore`` -> ``pymtl_rv64gc_core``,
+  ``PyMTLProcCL`` -> ``pymtl_proc_cl``, ``MyHTTPServer`` -> ``my_http_server``).
+  """
+  s = re.sub(r"PyMTL(?=[A-Z0-9]|$)", "Pymtl", name)
+  s = re.sub(r"([A-Z0-9]+)([A-Z][a-z])", r"\1_\2", s)
+  s = re.sub(r"([a-z])([A-Z])", r"\1_\2", s)
+  return s.lower()
 
 
 def _c_ident(name: str) -> str:
@@ -508,6 +514,7 @@ def emit_header_hh(
       "    void markDone(const std::string &reason);",
       "    PyMTLRequestPort *firstConnectedMasterPort();",
       "",
+      "    System *system_;",
       "    RequestorID requestorId_;",
       "    uint64_t coreId_;",
       "    Addr addrOffset_;",
@@ -2131,6 +2138,7 @@ def emit_source_cc(
       "",
       f"{simobj_name}::{simobj_name}(const Params &params)",
       "    : ClockedObject(params),",
+      "      system_(params.system),",
       "      requestorId_(params.system->getRequestorId(this)),",
       "      coreId_(params.core_id),",
       "      addrOffset_(params.addr_offset),",
@@ -2433,14 +2441,18 @@ def emit_source_cc(
       "        pkt->allocate();",
       "        ++owner_.stats_.memAtomics;",
       "    } else if (memType == PYMTL_MEM_INV || memType == PYMTL_MEM_FLUSH) {",
-      "        PendingMemResp resp;",
-      "        resp.memType = memType;",
-      "        resp.opaque = opaque;",
-      "        resp.test = 0;",
-      "        resp.len = 0;",
-      "        resp.data.assign(dataNBytes_, 0);",
-      "        respQueue_.push_back(std::move(resp));",
-      "        return;",
+      "        // Issue a real gem5 cache-maintenance CleanInvalidReq (CLEAN | INVALIDATE | DST_POC)",
+      "        // aligned to the system cache line size. Classic caches and Ruby protocols with",
+      "        // supports_flushes perform coherent writeback+invalidation; Ruby protocols without",
+      "        // flush support (e.g., CHI) emit gem5's RubyPort warn_once and respond cleanly.",
+      "        // Note: Ruby Sequencer only converts CleanInvalidReq/FlushReq (not bare InvalidateReq),",
+      "        // so both INV and FLUSH use CleanInvalidReq for universal gem5 compatibility.",
+      "        const Addr lineSize = owner_.system_->cacheLineSize();",
+      "        const Addr lineAddr = physAddr & ~(lineSize - 1);",
+      "        const Request::Flags cmFlags = Request::CLEAN | Request::INVALIDATE | Request::DST_POC;",
+      "        auto req = std::make_shared<Request>(lineAddr, lineSize, cmFlags, owner_.requestorId_);",
+      "        req->setContext(owner_.coreId_);",
+      "        pkt = Packet::createWrite(req);",
       "    } else {",
       '        panic("%s: unsupported PyMTL3 MemMsgType %u\\n", name(), memType);',
       "    }",
@@ -2513,6 +2525,9 @@ def emit_source_cc(
       "Tick",
       f"{simobj_name}::PyMTLResponsePort::recvAtomic(PacketPtr pkt)",
       "{",
+      '    warn_once("%s: recvAtomic() on PyMTL3 minion port is a timing-only stub "',
+      '              "(data not read/written); run gem5 in timing mode for accurate "',
+      '              "PyMTL3 minion accesses.\\n", name());',
       "    if (pkt->needsResponse()) pkt->makeResponse();",
       "    return owner_.clockPeriod();",
       "}",
@@ -2520,6 +2535,9 @@ def emit_source_cc(
       "void",
       f"{simobj_name}::PyMTLResponsePort::recvFunctional(PacketPtr pkt)",
       "{",
+      '    warn_once("%s: recvFunctional() on PyMTL3 minion port is a timing-only stub "',
+      '              "(data not read/written); functional accesses do not inspect "',
+      '              "PyMTL3 internal state.\\n", name());',
       "    if (pkt->needsResponse()) pkt->makeResponse();",
       "}",
       "",
@@ -2761,6 +2779,7 @@ Used by both `python_ipc` (stdin/stdout lock-step pipe) and `python_embed`
 import argparse
 import importlib
 import json
+import os
 import sys
 
 from pymtl3 import *
@@ -3172,6 +3191,15 @@ class PyMTLCoSimWorker:
 
 
 def main():
+  # Isolate the IPC protocol channel from any user print() / C-level stdout
+  # output inside construct(), @update, @update_ff, or imported modules by
+  # duplicating fd 1 for protocol replies and redirecting fd 1 & sys.stdout
+  # to stderr before constructing the user's PyMTL3 component.
+  proto_fd = os.dup(1)
+  os.dup2(2, 1)
+  sys.stdout = sys.stderr
+  proto_out = os.fdopen(proto_fd, "w", buffering=1)
+
   parser = argparse.ArgumentParser(description="PyMTL3 gem5 IPC worker")
   parser.add_argument("--model-factory", required=True)
   parser.add_argument("--model-kwargs", default="{{}}")
@@ -3185,12 +3213,15 @@ def main():
       line_trace=args.line_trace,
       vcd_file=args.vcd,
   )
-  for line in sys.stdin:
-    resp = worker.handle_line(line)
-    if resp == "BYE":
-      break
-    sys.stdout.write(resp + "\\n")
-    sys.stdout.flush()
+  try:
+    for line in sys.stdin:
+      resp = worker.handle_line(line)
+      if resp == "BYE":
+        break
+      proto_out.write(resp + "\\n")
+      proto_out.flush()
+  finally:
+    proto_out.close()
 
 
 if __name__ == "__main__":

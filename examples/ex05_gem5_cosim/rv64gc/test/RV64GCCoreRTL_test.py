@@ -520,7 +520,7 @@ print("OK:" + dut.get_metadata(Gem5SimObjectPass.backend_used))
   assert res.returncode == 0, f"RV64GC sim_cpp pass failed:\n{res.stdout}\n{res.stderr}"
   if not res.stdout.startswith("SKIP:"):
     assert "OK:sim_cpp" in res.stdout
-    assert (sc_dir / "py_mtlrv64_gc_core_simcpp.cc").exists()
+    assert (sc_dir / "pymtl_rv64gc_core_simcpp.cc").exists()
 
   if has_verilator():
     vl_dir = tmp_path / "rv64gc_verilator"

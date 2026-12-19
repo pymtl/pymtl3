@@ -465,9 +465,7 @@ def test_cpp_compile_and_run_proc_cl_python_ipc(tmp_path):
   )
   _write_mock_proc_driver_cc(
       driver_cc,
-      header_relpath="pymtl_proc_cl/py_mtl_proc_cl.hh"
-      if os.path.basename(files["header_hh"]) == "py_mtl_proc_cl.hh"
-      else f"pymtl_proc_cl/{os.path.basename(files['header_hh'])}",
+      header_relpath=f"pymtl_proc_cl/{os.path.basename(files['header_hh'])}",
       simobj_name="PyMTLProcCL",
       backend="python_ipc",
       mem_img_path=mem_img,
@@ -848,3 +846,127 @@ int main() {{
   run = subprocess.run([exe], capture_output=True, text=True)
   assert run.returncode == 0, f"Minion run failed:\n{run.stdout}\n{run.stderr}"
   assert "MINION PASS" in run.stdout
+
+
+# ========================================================================
+# 7. Reviewer regression tests: camel_to_snake, worker stdout isolation,
+#    CleanInvalidReq & minion warn_once
+# ========================================================================
+
+def test_camel_to_snake_acronyms():
+  from pymtl3.passes.backends.gem5.Gem5Codegen import camel_to_snake
+
+  assert camel_to_snake("PyMTLRV64GCCore") == "pymtl_rv64gc_core"
+  assert camel_to_snake("PyMTLProcCL") == "pymtl_proc_cl"
+  assert camel_to_snake("PyMTLProcRTL") == "pymtl_proc_rtl"
+  assert camel_to_snake("MyHTTPServer") == "my_http_server"
+  assert camel_to_snake("L2Cache") == "l2_cache"
+
+
+class _NoisyPrintCL(Component):
+  """CL component that prints to stdout during construct() and @update_once."""
+
+  def construct(s):
+    from pymtl3.dsl import CalleeIfcCL, CallerIfcCL
+
+    print("NOISY_CONSTRUCT_STDOUT")
+    s.tick_count = 0
+    s.in_q = []
+
+    def in_rdy():
+      return len(s.in_q) < 4
+
+    def in_recv(msg):
+      print(f"NOISY_RECV_STDOUT:{int(msg)}")
+      s.in_q.append(int(msg) + 1)
+
+    s.req_in = CalleeIfcCL(method=in_recv, rdy=in_rdy)
+    s.resp_out = CallerIfcCL()
+
+    @update_once
+    def up_noisy():
+      s.tick_count += 1
+      print(f"NOISY_UPDATE_STDOUT:{s.tick_count}")
+      if s.in_q and s.resp_out.rdy():
+        s.resp_out(s.in_q.pop(0))
+
+
+def test_python_worker_stdout_isolation(tmp_path):
+  """Verify user print() in construct()/@update_once cannot corrupt IPC pipe."""
+  out_dir = tmp_path / "noisy_worker"
+  dut = _NoisyPrintCL()
+  dut.elaborate()
+  dut.set_metadata(Gem5SimObjectPass.enable, True)
+  dut.set_metadata(Gem5SimObjectPass.simobject_name, "PyMTLNoisyCL")
+  dut.set_metadata(Gem5SimObjectPass.output_dir, str(out_dir))
+  dut.set_metadata(Gem5SimObjectPass.backend, "python_ipc")
+  dut.apply(Gem5SimObjectPass())
+
+  files = dut.get_metadata(Gem5SimObjectPass.generated_files)
+  test_dir = os.path.dirname(os.path.abspath(__file__))
+  repo_root = os.path.abspath(
+      os.path.join(test_dir, "..", "..", "..", "..", "..")
+  )
+  env = dict(os.environ)
+  pp_parts = [repo_root, test_dir]
+  if env.get("PYTHONPATH"):
+    pp_parts.append(env["PYTHONPATH"])
+  env["PYTHONPATH"] = ":".join(pp_parts)
+
+  proc = subprocess.Popen(
+      [
+          sys.executable,
+          "-u",
+          files["worker"],
+          "--model-factory",
+          f"{_NoisyPrintCL.__module__}:{_NoisyPrintCL.__qualname__}",
+      ],
+      stdin=subprocess.PIPE,
+      stdout=subprocess.PIPE,
+      stderr=subprocess.PIPE,
+      text=True,
+      env=env,
+  )
+  try:
+    def step(cmd: str) -> str:
+      proc.stdin.write(cmd + "\n")
+      proc.stdin.flush()
+      line = proc.stdout.readline().strip()
+      assert line.startswith("OK"), f"Corrupted IPC protocol reply: {line!r}"
+      return line
+
+    # Reset then push value 41 -> expect 42 back cleanly on stdout protocol pipe
+    step("STEP|RST=1")
+    r1 = step("STEP|RST=0|STIN:req_in=41")
+    r2 = step("STEP|RST=0")
+    proc.stdin.write("QUIT\n")
+    proc.stdin.flush()
+  finally:
+    stderr_out = proc.stderr.read()
+    proc.wait(timeout=10)
+
+  assert proc.returncode == 0
+  assert ("STOUT:resp_out:42" in r1) or ("STOUT:resp_out:42" in r2)
+  # All user print() calls were safely redirected to stderr, never stdout
+  assert "NOISY_CONSTRUCT_STDOUT" in stderr_out
+  assert "NOISY_UPDATE_STDOUT" in stderr_out
+
+
+def test_codegen_flush_and_minion_warn_once(tmp_path):
+  """Verify INV/FLUSH emit CleanInvalidReq and minion non-timing ports warn_once."""
+  out_dir = tmp_path / "proc_check"
+  dut = ProcCL()
+  dut.elaborate()
+  dut.set_metadata(Gem5SimObjectPass.enable, True)
+  dut.set_metadata(Gem5SimObjectPass.simobject_name, "PyMTLProcCL")
+  dut.set_metadata(Gem5SimObjectPass.output_dir, str(out_dir))
+  dut.set_metadata(Gem5SimObjectPass.backend, "python_ipc")
+  dut.apply(Gem5SimObjectPass())
+
+  files = dut.get_metadata(Gem5SimObjectPass.generated_files)
+  assert os.path.basename(files["header_hh"]) == "pymtl_proc_cl.hh"
+  src = open(files["source_cc"], encoding="utf-8").read()
+  assert "Request::CLEAN | Request::INVALIDATE | Request::DST_POC" in src
+  assert "owner_.system_->cacheLineSize()" in src
+  assert "recvAtomic() on PyMTL3 minion port is a timing-only stub" in src
+  assert "recvFunctional() on PyMTL3 minion port is a timing-only stub" in src

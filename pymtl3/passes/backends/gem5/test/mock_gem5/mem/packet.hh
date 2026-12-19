@@ -16,6 +16,8 @@ struct MemCmd {
         StoreCondReq,
         SwapReq,
         SwapResp,
+        CleanInvalidReq,
+        CleanInvalidResp,
     };
     Command cmd;
     MemCmd(Command c = ReadReq) : cmd(c) {}
@@ -36,7 +38,12 @@ class Packet {
     Packet(RequestPtr r, MemCmd c) : req(std::move(r)), cmd(c) {}
 
     static Packet *createRead(RequestPtr r) { return new Packet(std::move(r), MemCmd::ReadReq); }
-    static Packet *createWrite(RequestPtr r) { return new Packet(std::move(r), MemCmd::WriteReq); }
+    static Packet *createWrite(RequestPtr r) {
+        if (r->isCacheInvalidate()) {
+            return new Packet(std::move(r), MemCmd::CleanInvalidReq);
+        }
+        return new Packet(std::move(r), MemCmd::WriteReq);
+    }
 
     void allocate() { data_.assign(req->getSize(), 0); }
     bool hasData() const { return !data_.empty(); }
@@ -45,6 +52,7 @@ class Packet {
     bool isRead() const { return cmd.cmd == MemCmd::ReadReq || cmd.cmd == MemCmd::LoadLockedReq; }
     bool isWrite() const { return cmd.cmd == MemCmd::WriteReq || cmd.cmd == MemCmd::StoreCondReq; }
     bool isSwap() const { return cmd.cmd == MemCmd::SwapReq; }
+    bool isCleanInvalidateRequest() const { return cmd.cmd == MemCmd::CleanInvalidReq; }
     bool needsResponse() const { return true; }
 
     void setData(const uint8_t *src) {
@@ -60,6 +68,7 @@ class Packet {
         if (cmd.cmd == MemCmd::ReadReq || cmd.cmd == MemCmd::LoadLockedReq) cmd = MemCmd::ReadResp;
         else if (cmd.cmd == MemCmd::WriteReq || cmd.cmd == MemCmd::StoreCondReq) cmd = MemCmd::WriteResp;
         else if (cmd.cmd == MemCmd::SwapReq) cmd = MemCmd::SwapResp;
+        else if (cmd.cmd == MemCmd::CleanInvalidReq) cmd = MemCmd::CleanInvalidResp;
     }
 
     void pushSenderState(SenderState *s) {

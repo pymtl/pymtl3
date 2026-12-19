@@ -84,7 +84,7 @@ Generated gem5 EXTRAS SimObject Package (<output_dir>/)
 | `AMO_ADD/AND/OR/SWAP/MIN/MAX/MINU/MAXU/XOR` (`3..11`) | `SwapReq` + `Request::ATOMIC_RETURN_OP` + `TypedAtomicOpFunctor<T>` (32b & 64b) | `RubyRequestType_ATOMIC_RETURN` |
 | `LR` (`12`) | `LoadLockedReq` + `Request::LLSC` | `RubyRequestType_Load_Linked` (sets L1 reservation monitor) |
 | `SC` (`13`) | `StoreCondReq` + `Request::LLSC` | `RubyRequestType_Store_Conditional` (`resp.test = 0` on success, `1` on failure) |
-| `INV` (`14`) / `FLUSH` (`15`) | Clean completion response | Clean handshake |
+| `INV` (`14`) / `FLUSH` (`15`) | `CleanInvalidReq` + `Request::CLEAN \| INVALIDATE \| DST_POC` (cache-line aligned) | Coherent clean+invalidate in Classic caches and Ruby protocols with `supports_flushes` (emits gem5 `RubyPort` `warn_once` + response on Ruby protocols without flush support such as CHI) |
 
 - Every in-flight packet carries a `PyMTLSenderState` preserving `opaque`,
   `memType`, `reqLen`, and `sendTick` across variable-latency Ruby/DRAM
